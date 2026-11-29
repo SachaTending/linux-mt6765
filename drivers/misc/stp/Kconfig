@@ -1,0 +1,29 @@
+config MTK_STP
+	tristate "MediaTek CONSYS STP host/client framework"
+	depends on OF
+	help
+	  Generic bus for STP hosts (BTIF/UART/SDIO transports) and STP
+	  clients (WMT, BT, FM, GPS channels).  A DT hub binds client nodes
+	  to the registered host.
+
+config MTK_STP_LOOPBACK
+	tristate "STP loopback host (test only)"
+	depends on MTK_STP
+	help
+	  Test host that echoes each client frame back on the same channel.
+	  Useful for validating the STP bus without CONSYS hardware.
+
+config MTK_STP_RAW_CLIENT
+	tristate "STP raw character client"
+	depends on MTK_STP
+	help
+	  Exposes one /dev/stpN node per raw STP client, for sending and
+	  receiving payloads without WMT framing.
+
+config MTK_STP_WIFI_CLIENT
+	tristate "Minimal Wi-Fi WMT/STP client"
+	depends on MTK_STP
+	help
+	  Control-plane-only Wi-Fi client: verifies CONSYS readiness and sends
+	  WMT FUNC_CTRL(WMT/WIFI, ON) on the WMT STP channel.  It does not
+	  register a netdev or touch the AXI HIF.

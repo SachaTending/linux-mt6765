@@ -1,0 +1,14 @@
+config CONSYS_INIT_MT6765
+	tristate "Minimal MT6765 CONSYS startup"
+	depends on OF && HAS_IOMEM && COMMON_CLK && REGULATOR && PINCTRL
+	help
+	  Register-level hardware startup for the MT6765/MT8768T legacy
+	  CONNAC/WMT CONSYS block.  It clears and remaps the reserved EMI
+	  carveout, enables VCN18/VCN28/VCN33_BT, applies the raw A-Die
+	  pinmux/drive registers, releases CONSYS from reset, waits for the
+	  chip-ID and readiness values, and selects gps_lna_state_init.
+
+	  This driver does not download the ROM patch, implement WMT/STP or
+	  start the Wi-Fi data plane.  It is intended as a test bring-up
+	  driver for a kernel booted by uniLoader, not as a replacement for
+	  the full MediaTek driver.
