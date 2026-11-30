@@ -312,9 +312,34 @@
 			#clock-cells = <1>;
 		};
 
+		mcucfg: clock-controller@10200000 {
+			compatible = "mediatek,mt6765-mcucfg", "syscon";
+			reg = <0 0x10200000 0 0x800>;
+			#clock-cells = <1>;
+		};
+
 		pericfg: clock-controller@10003000 {
 			compatible = "mediatek,mt6765-pericfg", "syscon";
 			reg = <0 0x10003000 0 0x1000>;
+		};
+
+		/* Clocked from the SPM's mux; the SPM firmware executes its levels. */
+		dvfsrc: dvfsrc@10012000 {
+			compatible = "mediatek,mt6765-dvfsrc";
+			reg = <0 0x10012000 0 0x1000>;
+			clocks = <&topckgen CLK_TOP_SPM_SEL>;
+
+			/* A minimum VCORE vote (SW_REQ2); the highest vote and the DRAM level win. */
+			regulators {
+				compatible = "mediatek,mt6765-dvfsrc-regulator";
+
+				dvfsrc_vcore: dvfsrc-vcore {
+					regulator-name = "dvfsrc-vcore";
+					regulator-min-microvolt = <650000>;
+					regulator-max-microvolt = <800000>;
+					regulator-always-on;
+				};
+			};
 		};
 
 		pio: pin-controller@10005000 {
@@ -691,8 +716,7 @@
 		};
 
 		i2c3: i2c@1100f000 {
-			compatible = "mediatek,mt6765-i2c",
-				     "mediatek,mt8183-i2c";
+			compatible = "mediatek,mt6765-i2c";
 			reg = <0 0x1100f000 0 0x1000>,
 			      <0 0x11000300 0 0x0100>;
 
@@ -819,8 +843,7 @@
 		};
 
 		i2c6: i2c@1100d000 {
-			compatible = "mediatek,mt6765-i2c",
-				     "mediatek,mt8183-i2c";
+			compatible = "mediatek,mt6765-i2c";
 			reg = <0 0x1100d000 0 0x1000>,
 			      <0 0x11000600 0 0x0080>;
 
@@ -856,21 +879,16 @@
 
 
 		i2c5: i2c@11016000 {
-			compatible = "mediatek,mt6765-i2c",
-				     "mediatek,mt8183-i2c";
+			compatible = "mediatek,mt6765-i2c";
 			reg = <0 0x11016000 0 0x1000>,
 			      <0 0x11000580 0 0x0080>;
-
 			interrupts = <GIC_SPI 130 IRQ_TYPE_LEVEL_LOW>;
-
 			clocks = <&infracfg CLK_IFR_I2C_AP>,
 				 <&infracfg CLK_IFR_AP_DMA>;
 			clock-names = "main", "dma";
 			clock-div = <5>;
-
 			#address-cells = <1>;
 			#size-cells = <0>;
-
 			status = "disabled";
 		};
 
@@ -940,7 +958,7 @@
 			};
 
 			socinfo-data2@60 {
-				reg = <0x060 0x4>;	
+				reg = <0x060 0x4>;
 			};
 		};
 
@@ -1048,6 +1066,8 @@
 			iommus = <&iommu M4U_PORT_DISP_OVL0>;
 
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xb000 0x1000>;
+
+			status = "okay";
 		};
 
 		ovl_2l0: ovl@1400c000 {
@@ -1064,6 +1084,8 @@
 			iommus = <&iommu M4U_PORT_DISP_OVL0_2L>;
 
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xc000 0x1000>;
+
+			status = "okay";
 		};
 
 		rdma0: dma-controller@1400d000 {

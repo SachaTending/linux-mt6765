@@ -25,3 +25,16 @@ config WFWDL_SOFTMAC
 	  commands.  The low-level MMPDU path is unchanged; this is a
 	  bring-up option, not a guarantee that management frames reach
 	  the air.
+
+config WIFI_FWDL_MT6765_FULLMAC
+	tristate "MT6765 CONSYS Wi-Fi cfg80211 fullmac driver (WIP)"
+	depends on OF && HAS_IOMEM && CFG80211
+	depends on !WIFI_FWDL_MT6765
+	help
+	  Separate cfg80211 fullmac-style driver for the MT6765/MT8768T
+	  legacy CONNAC Wi-Fi block.  It reuses the same FWDL/PDMA/command
+	  transport as wifi-fwdl but exposes cfg80211 .connect/.disconnect
+	  instead of mac80211 softmac.
+
+	  This is WIP bring-up code.  Currently mutually exclusive with
+	  WIFI_FWDL_MT6765 to avoid duplicate firmware blob symbols.

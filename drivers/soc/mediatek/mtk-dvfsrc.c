@@ -775,6 +775,31 @@ static const struct dvfsrc_opp_desc dvfsrc_opp_mt8183_desc[] = {
 	}
 };
 
+static const struct dvfsrc_opp dvfsrc_opp_mt6765_lp4[] = {
+	{ 0, 0 }, { 1, 0 }, { 2, 0 }, { 2, 1 }, { 3, 1 }, { 3, 2 },
+};
+
+static const u8 dvfsrc_level_bits_mt6765[] = { 0, 1, 3, 4, 8, 9 };
+
+static const struct dvfsrc_opp_desc dvfsrc_opp_mt6765_desc[] = {
+	[0] = {
+		.opps = dvfsrc_opp_mt6765_lp4,
+		.num_opp = ARRAY_SIZE(dvfsrc_opp_mt6765_lp4),
+	},
+};
+
+static u32 dvfsrc_get_current_level_mt6765(struct mtk_dvfsrc *dvfsrc)
+{
+	u32 bit = dvfsrc_get_current_level_v1(dvfsrc);
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(dvfsrc_level_bits_mt6765); i++)
+		if (dvfsrc_level_bits_mt6765[i] == bit)
+			return i;
+
+	return ARRAY_SIZE(dvfsrc_level_bits_mt6765);
+}
+
 static const struct dvfsrc_soc_data mt8183_data = {
 	.opps_desc = dvfsrc_opp_mt8183_desc,
 	.regs = dvfsrc_mt8183_regs,
@@ -852,6 +877,30 @@ static const struct dvfsrc_soc_data mt8196_data = {
 	.wait_for_opp_level = dvfsrc_wait_for_opp_level_v4,
 	.wait_for_vcore_level = dvfsrc_wait_for_vcore_level_v4,
 	.bw_max_constraints = dvfsrc_bw_max_constr_v2,
+	.bw_min_constraints = dvfsrc_bw_min_constr_none,
+};
+
+static const struct dvfsrc_soc_data mt6765_data = {
+	/*
+	 * The SPM firmware switches the DRAM here, and from the lowest level it
+	 * took over 1 ms now and then (the LEVEL register reads no bit until it
+	 * is done): the request failed though the level came, and with it the
+	 * GPU's VCORE vote.
+	 */
+	/*.poll_timeout_us = 10000,*/
+	.opps_desc = dvfsrc_opp_mt6765_desc,
+	/*.num_opps_desc = ARRAY_SIZE(dvfsrc_opp_mt6765_desc),*/
+	.regs = dvfsrc_mt8183_regs,
+	.calc_dram_bw = dvfsrc_calc_dram_bw_v1,
+	.get_target_level = dvfsrc_get_target_level_v1,
+	.get_current_level = dvfsrc_get_current_level_mt6765,
+	.get_vcore_level = dvfsrc_get_vcore_level_v1,
+	.set_dram_bw = dvfsrc_set_dram_bw_v1,
+	.set_opp_level = dvfsrc_set_opp_level_v1,
+	.set_vcore_level = dvfsrc_set_vcore_level_v1,
+	.wait_for_opp_level = dvfsrc_wait_for_opp_level_v1,
+	.wait_for_vcore_level = dvfsrc_wait_for_vcore_level_v1,
+	.bw_max_constraints = dvfsrc_bw_max_constr_v1,
 	.bw_min_constraints = dvfsrc_bw_min_constr_none,
 };
 

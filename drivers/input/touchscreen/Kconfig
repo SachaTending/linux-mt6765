@@ -1412,4 +1412,24 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+config TOUCHSCREEN_FTS8006S_SPI
+	tristate "Focaltech FT8006S SPI touchscreen"
+	depends on SPI_MASTER
+	help
+	  Minimal SPI driver for Focaltech FT8006S touch controllers.
+	  Uses the standard report path (chip ID, threaded IRQ, MT type B).
+	  Firmware upgrade, gestures and ESD check are not implemented.
+
+	  If unsure, say N.
+
+config TOUCHSCREEN_NT36XXX_SPI
+	tristate "Novatek NT36xxx SPI touchscreen"
+	depends on SPI_MASTER
+	help
+	  Separate minimal SPI driver for Novatek NT36xxx touch controllers.
+	  Assumes firmware is already running in the controller; host-download
+	  of novatek_ts_fw.bin is not implemented yet.
+
+	  If unsure, say N.
+
 endif

@@ -9,7 +9,9 @@
  *   fw_dl.c            tailer parse, EMI regions, DOWNLOAD_CONFIG / WIFI_START
  *   connac.c           bus mapping and ready bits
  *
- * No request_firmware().  All firmware completion is polled so no IRQ is
+ * Firmware is first requested with request_firmware() from
+ * mediatek/consys/; if that fails, the .incbin fallback linked into the
+ * kernel is used.  All firmware completion is currently polled so no IRQ is
  * needed.  Once the firmware is ready the station interface is registered
  * either through a minimal cfg80211 stub or through mac80211 when
  * CONFIG_WFWDL_SOFTMAC is enabled.  Normal firmware commands
@@ -27,7 +29,9 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
+#include <linux/firmware.h>
 #include <linux/if_arp.h>
+#include <linux/interrupt.h>
 #include <linux/ieee80211.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -55,6 +59,7 @@
 #define WPDMA_RST_PTR		0x420C
 #define WPDMA_APSRC_ACK		0x4160
 #define WPDMA_SLP_PROT		0x4154
+#define MCU2HOST_SW_INT_STA	0x41F0
 #define MCU2HOST_SW_INT_ENA	0x41F4
 #define WPDMA_PAUSE_TX_Q	0x4224
 #define WPDMA_PAUSE_RX_TH10	0x4260
@@ -184,6 +189,7 @@
 #define EVENT_ID_TX_DONE	0x0F
 #define EVENT_ID_ACTIVATE_STA	0x0C
 #define EVENT_ID_BSS_ABSENCE	0x11
+#define EVENT_ID_BSS_BEACON_TIMEOUT 0x13
 #define EVENT_ID_STA_PS_MODE	0x12
 #define EVENT_ID_CMD_NOT_FOUND	0xFD
 
@@ -199,6 +205,7 @@
 
 /* Scan command values. */
 #define SCAN_BAND_2G4		1
+#define SCAN_BAND_5G		2
 #define SCAN_TYPE_ACTIVE	1
 #define SCAN_CHANNEL_FULL	0
 #define SCAN_SOURCE_NORMAL	BIT(0)
@@ -223,6 +230,13 @@
 #define TAILER_COMMON_SZ	36
 #define TAILER_REGION_SZ	40
 
+/* Loaded with request_firmware() before PDMA setup.  The files are embedded
+ * in the kernel via CONFIG_EXTRA_FIRMWARE so no mounted rootfs is required.
+ */
+#define WFWD_PATCH_FW_NAME "mediatek/consys/soc1_0_patch_mcu_1_1_hdr.bin"
+#define WFWD_RAM_FW_NAME "mediatek/consys/WIFI_RAM_CODE_soc1_0_1_1.bin"
+
+/* Fallback images linked into the kernel when request_firmware() fails. */
 extern const u8 wifi_ram_code[];
 extern const u8 wifi_ram_code_end[];
 extern const u8 wifi_patch[];
@@ -263,6 +277,9 @@ struct wfwdl_wiphy_priv {
 	struct ieee80211_channel channels[14];
 	struct ieee80211_rate rates[12];
 	struct ieee80211_supported_band band;
+	struct ieee80211_channel channels_5g[25];
+	struct ieee80211_rate rates_5g[8];
+	struct ieee80211_supported_band band_5g;
 };
 
 /* Wire layouts mirrored from wsys_cmd_handler_fw.h.  Natural alignment matches
@@ -669,6 +686,9 @@ struct wfwdl {
 	struct ieee80211_channel softmac_channels[14];
 	struct ieee80211_rate softmac_rates[12];
 	struct ieee80211_supported_band softmac_band;
+	struct ieee80211_channel softmac_channels_5g[25];
+	struct ieee80211_rate softmac_rates_5g[8];
+	struct ieee80211_supported_band softmac_band_5g;
 	/* [UNVERIFIED] TX_DONE carries the TXD software sequence number, not the
 	 * mac80211 sequence number.  Keep a small FIFO of outstanding skbs and
 	 * match the firmware sequence when completing them.
@@ -678,6 +698,11 @@ struct wfwdl {
 	u8 softmac_tx_head;
 	u8 softmac_tx_tail;
 	spinlock_t softmac_tx_lock;
+	/* Skbs waiting for a TX_DONE slot.  Kept here instead of dropping them
+	 * so mac80211 flow control can stop the queues until the event ring is
+	 * drained.  [UNVERIFIED on hardware]
+	 */
+	struct sk_buff_head softmac_tx_overflow;
 	u8 softmac_ssid[IEEE80211_MAX_SSID_LEN];
 	u8 softmac_ssid_len;
 	u8 softmac_bssid[ETH_ALEN];
@@ -687,15 +712,27 @@ struct wfwdl {
 	bool softmac_sta_added;
 	bool softmac_scan_hw;
 	bool softmac_started;
+	struct ieee80211_vif *softmac_vif;
 	struct ieee80211_scan_request *softmac_hw_scan_req;
 #endif
 	u8 mac_addr[ETH_ALEN];
 	u8 seq;
 	atomic_t mgmt_sn;
 	bool fw_ready;
+	/* request_firmware() result, or NULL when the built-in fallback is used. */
+	const struct firmware *patch_fw;
+	const struct firmware *ram_fw;
+	const u8 *patch_image;
+	const u8 *ram_image;
+	size_t patch_size;
+	size_t ram_size;
+	int irq;
 
 	struct mutex cmd_mutex;
 	struct mutex scan_mutex;
+	/* Serializes RX ring draining between the threaded IRQ handler and the
+	 * 10 ms safety-net poll work. */
+	struct mutex rx_lock;
 	struct completion scan_wait;
 	struct work_struct scan_work;
 	struct delayed_work poll_work;
@@ -952,29 +989,6 @@ static const char *wfwdl_event_name(u8 eid)
 	}
 }
 
-/* EIDs worth dumping even outside an active scan/association. */
-static bool wfwdl_event_interesting(u8 eid)
-{
-	switch (eid) {
-	case 0x00:
-	case 0x07:
-	case 0x0c:
-	case 0x0d:
-	case 0x0f:
-	case 0x10:
-	case 0x11:
-	case 0x13:
-	case 0x1b:
-	case 0x1f:
-	case 0x24:
-	case 0x27:
-	case 0xfd:
-		return true;
-	default:
-		return false;
-	}
-}
-
 /* Bounded dump of a raw RX buffer: RXD/prefix plus the decoded 802.11 FC.
  * Used while connecting so an auth response hidden in an unexpected event or
  * on the data ring is visible in the serial log.
@@ -1008,10 +1022,13 @@ static void wfwdl_dump_rx(const char *tag, const u8 *buf, u16 rx_len,
 }
 
 /* Check CONSYS startup without blocking the initcall: consys-init probes
- * later and resets the MCU even if the ready value survived a warm reboot. */
+ * later and resets the MCU even if the ready value survived a warm reboot.
+ * [CODE] stp_wifi_enabled belongs to the legacy STP loopback WMT client;
+ * monolithic wifi-fwdl owns the active Wi-Fi CONSYS/FWDL path and must not
+ * block on that client. */
 static int wait_consys_ready(struct wfwdl *w)
 {
-	if (!consys_init_ready || !stp_wifi_enabled)
+	if (!consys_init_ready)
 		return -EAGAIN;
 	return readl(w->consys_mcu + CONSYS_MCU_READY_OFF) ==
 	       CONSYS_MCU_READY_VAL ? 0 : -EAGAIN;
@@ -1442,13 +1459,17 @@ static int wfwdl_send_basic_config(struct wfwdl *w)
 	u8 payload[12] = { 0 };
 	int ret;
 
+	/* ucNative80211 = 1: request native 802.11 mode as gen4m does by
+	 * default on modern chips.  [UNVERIFIED on MT6765 firmware] */
+	payload[0] = 1;
+
 	mutex_lock(&w->cmd_mutex);
 	ret = wfwdl_tx_normal(w, CMD_ID_BASIC_CONFIG, 1, payload,
 			      sizeof(payload), NULL);
 	mutex_unlock(&w->cmd_mutex);
 	if (ret)
 		return ret;
-	pr_crit("WFWD: CMD_BASIC_CONFIG sent\n");
+	pr_crit("WFWD: CMD_BASIC_CONFIG sent (native80211=1)\n");
 	return 0;
 }
 
@@ -1599,17 +1620,29 @@ static int wfwdl_send_scan_request(struct wfwdl *w,
 	}
 
 	n_channels = min_t(u32, req->n_channels, SCAN_CMD_CHNL_NUM);
-	/* Bring-up: force an explicit 2.4 GHz channel list.  Full-mac mode scanned
-	 * all channels, but softmac saw only channel 1; SCAN_CHANNEL_FULL also
-	 * produced chan=1-only results on this firmware, so be explicit.
+	/* Bring-up: use explicit channel list. SCAN_CHANNEL_FULL produced
+	 * chan=1-only results on this firmware, so be explicit. [UNVERIFIED]
+	 * 5G support is added but not hardware-validated on this board.
 	 */
 	cmd->channel_type = 4; /* SCAN_CHANNEL_SPECIFIED */
-	cmd->channel_num = 14;
-	for (i = 0; i < cmd->channel_num; i++) {
-		cmd->channel_list[i].band = SCAN_BAND_2G4;
-		cmd->channel_list[i].channel = i + 1;
+	cmd->channel_num = 0;
+	for (i = 0; i < req->n_channels && cmd->channel_num < SCAN_CMD_CHNL_NUM; i++) {
+		struct ieee80211_channel *ch = req->channels[i];
+		u8 band = (ch->band == NL80211_BAND_5GHZ) ? SCAN_BAND_5G :
+							    SCAN_BAND_2G4;
+
+		cmd->channel_list[cmd->channel_num].band = band;
+		cmd->channel_list[cmd->channel_num].channel = ch->hw_value;
+		cmd->channel_num++;
 	}
-	pr_crit("WFWD: scan req n_channels=%u -> explicit 2.4G %u chans\n",
+	if (!cmd->channel_num) {
+		cmd->channel_num = 14;
+		for (i = 0; i < cmd->channel_num; i++) {
+			cmd->channel_list[i].band = SCAN_BAND_2G4;
+			cmd->channel_list[i].channel = i + 1;
+		}
+	}
+	pr_crit("WFWD: scan req n_channels=%u -> explicit %u chans\n",
 		req->n_channels, cmd->channel_num);
 
 	if (req->ie_len) {
@@ -1626,7 +1659,7 @@ static int wfwdl_send_scan_request(struct wfwdl *w,
 		return ret;
 
 	*seq_out = seq;
-	pr_crit("WFWD: scan request sent seq=%u ssids=%u req_channels=%u mode=explicit14\n",
+	pr_crit("WFWD: scan request sent seq=%u ssids=%u req_channels=%u mode=explicit\n",
 		seq, n_ssids, n_channels);
 	return 0;
 }
@@ -2346,23 +2379,36 @@ static void wfwdl_scan_work(struct work_struct *work)
 
 static struct ieee80211_channel *wfwdl_find_channel(struct wfwdl *w, u8 chan)
 {
-	int freq = ieee80211_channel_to_frequency(chan, NL80211_BAND_2GHZ);
+	enum nl80211_band band = (chan <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
+	int freq = ieee80211_channel_to_frequency(chan, band);
 	int i;
 
 #ifdef CONFIG_WFWDL_SOFTMAC
 	if (w->hw) {
-		for (i = 0; i < ARRAY_SIZE(w->softmac_channels); i++)
-			if (w->softmac_channels[i].center_freq == freq)
-				return &w->softmac_channels[i];
+		if (band == NL80211_BAND_2GHZ) {
+			for (i = 0; i < ARRAY_SIZE(w->softmac_channels); i++)
+				if (w->softmac_channels[i].center_freq == freq)
+					return &w->softmac_channels[i];
+		} else {
+			for (i = 0; i < ARRAY_SIZE(w->softmac_channels_5g); i++)
+				if (w->softmac_channels_5g[i].center_freq == freq)
+					return &w->softmac_channels_5g[i];
+		}
 		return NULL;
 	}
 #endif
 	{
 		struct wfwdl_wiphy_priv *priv = wiphy_priv(w->wiphy);
 
-		for (i = 0; i < ARRAY_SIZE(priv->channels); i++)
-			if (priv->channels[i].center_freq == freq)
-				return &priv->channels[i];
+		if (band == NL80211_BAND_2GHZ) {
+			for (i = 0; i < ARRAY_SIZE(priv->channels); i++)
+				if (priv->channels[i].center_freq == freq)
+					return &priv->channels[i];
+		} else {
+			for (i = 0; i < ARRAY_SIZE(priv->channels_5g); i++)
+				if (priv->channels_5g[i].center_freq == freq)
+					return &priv->channels_5g[i];
+		}
 	}
 	return NULL;
 }
@@ -2550,9 +2596,8 @@ static void wfwdl_softmac_rx(struct wfwdl *w, const u8 *frame, u16 len,
 
 	status = IEEE80211_SKB_RXCB(skb);
 	memset(status, 0, sizeof(*status));
-	status->band = NL80211_BAND_2GHZ;
-	status->freq = ieee80211_channel_to_frequency(ri->chan,
-						     NL80211_BAND_2GHZ);
+	status->band = (ri->chan <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
+	status->freq = ieee80211_channel_to_frequency(ri->chan, status->band);
 	status->signal = -55;
 	status->rate_idx = 0;
 	status->boottime_ns = ktime_get_boottime_ns();
@@ -2780,6 +2825,8 @@ static void wfwdl_handle_rx_frame(struct wfwdl *w, const u8 *buf, u16 rx_len)
 /* Band/capability tables are defined with the cfg80211 path below. */
 static const struct ieee80211_channel wfwdl_channels_2ghz[14];
 static const struct ieee80211_rate wfwdl_rates[12];
+static const struct ieee80211_channel wfwdl_channels_5ghz[25];
+static const struct ieee80211_rate wfwdl_rates_5g[8];
 static const u32 wfwdl_cipher_suites[5];
 static const u32 wfwdl_akm_suites[4];
 
@@ -2838,11 +2885,8 @@ static void wfwdl_softmac_tx_fail(struct wfwdl *w, struct sk_buff *skb)
 	ieee80211_tx_status_irqsafe(w->hw, skb);
 }
 
-static void wfwdl_softmac_tx(struct ieee80211_hw *hw,
-			     struct ieee80211_tx_control *control,
-			     struct sk_buff *skb)
+static int wfwdl_softmac_tx_one(struct wfwdl *w, struct sk_buff *skb)
 {
-	struct wfwdl *w = hw->priv;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
 	u8 eth[1536] __aligned(4);
@@ -2853,9 +2897,8 @@ static void wfwdl_softmac_tx(struct ieee80211_hw *hw,
 	u8 used;
 	int ret, idx;
 
-	(void)control;
 	if (!w->fw_ready || skb->len < 10)
-		goto fail;
+		return -EINVAL;
 
 	fc = le16_to_cpu(hdr->frame_control);
 	/* Hardware CCMP is selected by set_key(); mac80211 leaves the frame
@@ -2865,26 +2908,26 @@ static void wfwdl_softmac_tx(struct ieee80211_hw *hw,
 
 	if (ieee80211_is_mgmt(fc) || ieee80211_is_ctl(fc)) {
 		if (skb->len > sizeof(eth))
-			goto fail;
+			return -EINVAL;
 		frame = skb->data;
 		ret = wfwdl_tx_data_frame(w, frame, skb->len, true, protect,
 					  &sn);
 	} else if (ieee80211_is_data(fc)) {
 		hdr_len = ieee80211_hdrlen(hdr->frame_control);
 		if (hdr_len + 8 > skb->len)
-			goto fail;
+			return -EINVAL;
 		if (skb->data[hdr_len] != 0xaa ||
 		    skb->data[hdr_len + 1] != 0xaa ||
 		    skb->data[hdr_len + 2] != 0x03 ||
 		    skb->data[hdr_len + 3] || skb->data[hdr_len + 4] ||
 		    skb->data[hdr_len + 5])
-			goto fail;
+			return -EINVAL;
 		ethertype = (skb->data[hdr_len + 6] << 8) |
 			    skb->data[hdr_len + 7];
 		payload_len = skb->len - hdr_len - 8;
 		eth_len = ETH_HLEN + payload_len;
 		if (eth_len > sizeof(eth))
-			goto fail;
+			return -EINVAL;
 		memcpy(eth, ieee80211_get_DA(hdr), ETH_ALEN);
 		memcpy(eth + ETH_ALEN, ieee80211_get_SA(hdr), ETH_ALEN);
 		eth[12] = ethertype >> 8;
@@ -2895,29 +2938,104 @@ static void wfwdl_softmac_tx(struct ieee80211_hw *hw,
 				eth_len, protect);
 		ret = wfwdl_tx_data_frame(w, eth, eth_len, false, protect, &sn);
 	} else {
-		goto fail;
+		return -EINVAL;
 	}
 
 	if (ret)
-		goto fail;
+		return ret;
 
 	spin_lock_irqsave(&w->softmac_tx_lock, flags);
 	used = w->softmac_tx_tail - w->softmac_tx_head;
 	if (used >= ARRAY_SIZE(w->softmac_tx_pending)) {
 		spin_unlock_irqrestore(&w->softmac_tx_lock, flags);
 		pr_crit_ratelimited("WFWD: softmac TX FIFO full used=%u\n", used);
-		goto fail;
+		return -ENOSPC;
 	}
 	idx = w->softmac_tx_tail %
 	      ARRAY_SIZE(w->softmac_tx_pending);
 	w->softmac_tx_pending[idx] = skb;
 	w->softmac_tx_sn[idx] = sn;
 	w->softmac_tx_tail++;
-	spin_unlock_irqrestore(&w->softmac_tx_lock, flags);
-	return;
 
-fail:
-	wfwdl_softmac_tx_fail(w, skb);
+	/* HACK [UNVERIFIED]: if TX_DONE stalls (beacon timeout/firmware issue),
+	 * pending frames pile up and block all TX.  Keep only the newest frame
+	 * pending so the queue cannot deadlock; older in-flight frames are
+	 * reported as failed.  Remove once TX_DONE reliability is fixed. */
+	while ((u8)(w->softmac_tx_tail - w->softmac_tx_head) > 1) {
+		u8 old = w->softmac_tx_head %
+			 ARRAY_SIZE(w->softmac_tx_pending);
+		struct sk_buff *old_skb = w->softmac_tx_pending[old];
+
+		w->softmac_tx_pending[old] = NULL;
+		w->softmac_tx_head++;
+		if (old_skb) {
+			spin_unlock_irqrestore(&w->softmac_tx_lock, flags);
+			wfwdl_softmac_tx_fail(w, old_skb);
+			spin_lock_irqsave(&w->softmac_tx_lock, flags);
+		}
+	}
+	spin_unlock_irqrestore(&w->softmac_tx_lock, flags);
+	return 0;
+}
+
+/* Called from poll_work (sleepable context) after the event ring has been
+ * drained.  TX_DONE completions free pending FIFO slots; retry overflow skbs
+ * until the FIFO fills again or the overflow queue is empty.
+ */
+static void wfwdl_softmac_flush_overflow(struct wfwdl *w)
+{
+	struct sk_buff *skb;
+	int ret;
+
+	if (skb_queue_empty(&w->softmac_tx_overflow))
+		return;
+
+	while ((skb = skb_dequeue(&w->softmac_tx_overflow))) {
+		ret = wfwdl_softmac_tx_one(w, skb);
+		if (ret == -ENOSPC) {
+			skb_queue_head(&w->softmac_tx_overflow, skb);
+			break;
+		}
+		if (ret)
+			wfwdl_softmac_tx_fail(w, skb);
+	}
+
+	if (skb_queue_empty(&w->softmac_tx_overflow) && w->hw) {
+		ieee80211_wake_queues(w->hw);
+		pr_crit("WFWD: softmac TX overflow flushed, queues awake\n");
+	}
+}
+
+static void wfwdl_softmac_tx(struct ieee80211_hw *hw,
+			     struct ieee80211_tx_control *control,
+			     struct sk_buff *skb)
+{
+	struct wfwdl *w = hw->priv;
+	unsigned long flags;
+	u8 used;
+	int ret;
+
+	(void)control;
+
+	spin_lock_irqsave(&w->softmac_tx_lock, flags);
+	used = w->softmac_tx_tail - w->softmac_tx_head;
+	spin_unlock_irqrestore(&w->softmac_tx_lock, flags);
+
+	if (used >= ARRAY_SIZE(w->softmac_tx_pending)) {
+		/* Do not sleep here: stash the skb, stop mac80211 queues and let
+		 * poll_work drain TX_DONE events, then retry from there.
+		 */
+		skb_queue_tail(&w->softmac_tx_overflow, skb);
+		ieee80211_stop_queues(hw);
+		schedule_delayed_work(&w->poll_work, 0);
+		pr_crit_ratelimited("WFWD: softmac TX FIFO full, queued overflow used=%u\n",
+				    used);
+		return;
+	}
+
+	ret = wfwdl_softmac_tx_one(w, skb);
+	if (ret)
+		wfwdl_softmac_tx_fail(w, skb);
 }
 
 static int wfwdl_softmac_start(struct ieee80211_hw *hw)
@@ -2931,19 +3049,52 @@ static int wfwdl_softmac_start(struct ieee80211_hw *hw)
 	return 0;
 }
 
+static void wfwdl_softmac_flush_pending_tx(struct wfwdl *w)
+{
+	struct ieee80211_hw *hw = w->hw;
+	struct sk_buff *skb;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&w->softmac_tx_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(w->softmac_tx_pending); i++) {
+		skb = w->softmac_tx_pending[i];
+		if (!skb)
+			continue;
+		w->softmac_tx_pending[i] = NULL;
+		spin_unlock_irqrestore(&w->softmac_tx_lock, flags);
+		ieee80211_free_txskb(hw, skb);
+		spin_lock_irqsave(&w->softmac_tx_lock, flags);
+	}
+	w->softmac_tx_head = 0;
+	w->softmac_tx_tail = 0;
+	spin_unlock_irqrestore(&w->softmac_tx_lock, flags);
+
+	while ((skb = skb_dequeue(&w->softmac_tx_overflow)))
+		ieee80211_free_txskb(hw, skb);
+
+	if (hw)
+		ieee80211_wake_queues(hw);
+}
+
 static void wfwdl_softmac_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct wfwdl *w = hw->priv;
 
 	(void)suspend;
 	WRITE_ONCE(w->softmac_started, false);
+	wfwdl_softmac_flush_pending_tx(w);
 	pr_crit("WFWD: mac80211 stop\n");
 }
 
 static int wfwdl_softmac_add_iface(struct ieee80211_hw *hw,
 				   struct ieee80211_vif *vif)
 {
-	(void)hw;
+	struct wfwdl *w = hw->priv;
+
+	if (w->softmac_vif)
+		return -EBUSY;
+	w->softmac_vif = vif;
 	pr_crit("WFWD: mac80211 add interface type=%d addr=%pM\n",
 		vif->type, vif->addr);
 	return 0;
@@ -2952,8 +3103,10 @@ static int wfwdl_softmac_add_iface(struct ieee80211_hw *hw,
 static void wfwdl_softmac_remove_iface(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif)
 {
-	(void)hw;
-	(void)vif;
+	struct wfwdl *w = hw->priv;
+
+	if (w->softmac_vif == vif)
+		w->softmac_vif = NULL;
 	pr_crit("WFWD: mac80211 remove interface\n");
 }
 
@@ -3268,6 +3421,7 @@ static int wfwdl_softmac_init(struct wfwdl *w)
 	SET_IEEE80211_DEV(hw, w->dev);
 	SET_IEEE80211_PERM_ADDR(hw, w->mac_addr);
 	spin_lock_init(&w->softmac_tx_lock);
+	skb_queue_head_init(&w->softmac_tx_overflow);
 	w->softmac_fw_sta_state = 0;
 
 	ieee80211_hw_set(hw, SIGNAL_DBM);
@@ -3297,6 +3451,18 @@ static int wfwdl_softmac_init(struct wfwdl *w)
 	band->n_bitrates = ARRAY_SIZE(w->softmac_rates);
 	wiphy->bands[NL80211_BAND_2GHZ] = band;
 
+	memcpy(w->softmac_channels_5g, wfwdl_channels_5ghz,
+	       sizeof(w->softmac_channels_5g));
+	memcpy(w->softmac_rates_5g, wfwdl_rates_5g,
+	       sizeof(w->softmac_rates_5g));
+	memset(&w->softmac_band_5g, 0, sizeof(w->softmac_band_5g));
+	band = &w->softmac_band_5g;
+	band->channels = w->softmac_channels_5g;
+	band->n_channels = ARRAY_SIZE(w->softmac_channels_5g);
+	band->bitrates = w->softmac_rates_5g;
+	band->n_bitrates = ARRAY_SIZE(w->softmac_rates_5g);
+	wiphy->bands[NL80211_BAND_5GHZ] = band;
+
 	ret = ieee80211_register_hw(hw);
 	if (ret) {
 		pr_crit("WFWD: ieee80211_register_hw failed %d\n", ret);
@@ -3314,6 +3480,7 @@ static void wfwdl_softmac_exit(struct wfwdl *w)
 {
 	struct ieee80211_hw *hw = w->hw;
 	struct cfg80211_scan_info info = { .aborted = true };
+	struct sk_buff *skb;
 	int i;
 
 	if (!hw)
@@ -3331,6 +3498,8 @@ static void wfwdl_softmac_exit(struct wfwdl *w)
 			w->softmac_tx_pending[i] = NULL;
 		}
 	}
+	while ((skb = skb_dequeue(&w->softmac_tx_overflow)))
+		ieee80211_free_txskb(hw, skb);
 	ieee80211_unregister_hw(hw);
 	ieee80211_free_hw(hw);
 	w->hw = NULL;
@@ -3356,12 +3525,10 @@ static void wfwdl_handle_event(struct wfwdl *w, const u8 *buf)
 	if (rx_len < 16)
 		return;
 
-	/* While associating, dump every RX-ring-1 buffer.  An auth response
-	 * with an unexpected packet type used to disappear as an "ignored
-	 * event" before we could see its 802.11 FC.
+	/* Keep verbose event dumps only for unknown/unexpected events; known
+	 * events are handled below with compact logs.  During association we
+	 * still need to catch auth/assoc frames that arrive on RX ring 1.
 	 */
-	if (conn_state || wfwdl_event_interesting(eid))
-		wfwdl_dump_rx("event", buf, rx_len, &dbg_cnt);
 
 	/* The firmware posts management frames on RX ring 1 together with
 	 * events (RX_PKT_TYPE_SW_DEFINED / SW_FRAME).  They have no real EID;
@@ -3461,6 +3628,16 @@ static void wfwdl_handle_event(struct wfwdl *w, const u8 *buf)
 				    buf[28], buf[29], buf[30], buf[31]);
 		return;
 	}
+	if (eid == EVENT_ID_BSS_BEACON_TIMEOUT) {
+		pr_crit_ratelimited("WFWD: BSS_BEACON_TIMEOUT\n");
+#ifdef CONFIG_WFWDL_SOFTMAC
+		if (READ_ONCE(w->softmac_started) && w->softmac_vif) {
+			wfwdl_softmac_flush_pending_tx(w);
+			ieee80211_beacon_loss(w->softmac_vif);
+		}
+#endif
+		return;
+	}
 
 	if (!scan_seq || (seq != scan_seq && body_seq != scan_seq)) {
 		pr_crit_ratelimited("WFWD: ignore event 0x%02x(%s) "
@@ -3498,6 +3675,7 @@ static void wfwdl_handle_event(struct wfwdl *w, const u8 *buf)
 		complete(&w->scan_wait);
 		break;
 	default:
+		wfwdl_dump_rx("event", buf, rx_len, &dbg_cnt);
 		pr_crit_ratelimited("WFWD: unexpected event eid=0x%02x seq=%u\n",
 				    eid, seq);
 		break;
@@ -3584,15 +3762,115 @@ static void wfwdl_process_data_ring(struct wfwdl *w)
 	}
 }
 
+/* Drain both RX rings (and the softmac TX overflow FIFO).  Called from the
+ * threaded WPDMA IRQ handler for low-latency RX, and from wfwdl_poll_work()
+ * as a safety net.  rx_lock serializes the two contexts; the threaded
+ * handler runs in process context so the mutexes taken by event/frame
+ * handling are safe here. */
+static void wfwdl_drain_rx(struct wfwdl *w)
+{
+	mutex_lock(&w->rx_lock);
+	wfwdl_process_event_ring(w);
+	wfwdl_process_data_ring(w);
+#ifdef CONFIG_WFWDL_SOFTMAC
+	wfwdl_softmac_flush_overflow(w);
+#endif
+	mutex_unlock(&w->rx_lock);
+}
+
+/* WPDMA interrupt now drives RX directly: the threaded handler ACKs the
+ * interrupt and drains the rings in the same invocation instead of merely
+ * waking poll_work.  Vendor kalDevReadIntStatus() ACKs INT_STA by writing
+ * the read value back (W1C), and clears MCU2HOST_SW_INT_STA for the
+ * software-error summary.  We keep the dynamic WPDMA mask untouched (as
+ * the vendor does) -- IRQF_ONESHOT already prevents re-entry while the
+ * thread runs, and the rings are drained before it returns.  The 10 ms
+ * poll work remains enabled as a safety net in case an IRQ is lost.
+ */
+static irqreturn_t wfwdl_irq_thread(int irq, void *dev_id)
+{
+	struct wfwdl *w = dev_id;
+	u32 sta = rd(w, WPDMA_INT_STA);
+
+	if (!sta)
+		return IRQ_NONE;
+
+	/* ACK before draining: anything that arrives during the drain sets
+	 * INT_STA again and raises a fresh IRQ (no lost wake-ups). */
+	wr(w, WPDMA_INT_STA, sta);
+	if (sta & BIT(29))
+		wr(w, MCU2HOST_SW_INT_STA, ERROR_DETECT_MASK);
+	pr_crit_ratelimited("WFWD: WPDMA IRQ sta=0x%08x\n", sta);
+
+	if (!READ_ONCE(w->removing))
+		wfwdl_drain_rx(w);
+	return IRQ_HANDLED;
+}
+
 static void wfwdl_poll_work(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct wfwdl *w = container_of(dwork, struct wfwdl, poll_work);
 
-	wfwdl_process_event_ring(w);
-	wfwdl_process_data_ring(w);
-	if (!READ_ONCE(w->removing))
-		schedule_delayed_work(&w->poll_work, msecs_to_jiffies(10));
+	if (READ_ONCE(w->removing))
+		return;
+
+	wfwdl_drain_rx(w);
+	schedule_delayed_work(&w->poll_work, msecs_to_jiffies(10));
+}
+
+/* Prefer firmware from mediatek/consys/ in the rootfs/initramfs.  If it is
+ * not present, fall back to the .incbin images linked into the kernel so
+ * bring-up does not depend on a mounted /lib/firmware.
+ */
+static void wfwdl_release_firmware(void *data)
+{
+	struct wfwdl *w = data;
+
+	release_firmware(w->patch_fw);
+	release_firmware(w->ram_fw);
+	w->patch_fw = NULL;
+	w->ram_fw = NULL;
+	w->patch_image = NULL;
+	w->ram_image = NULL;
+}
+
+static int wfwdl_load_firmware(struct wfwdl *w)
+{
+	int ret;
+
+	ret = request_firmware(&w->patch_fw, WFWD_PATCH_FW_NAME, w->dev);
+	if (ret) {
+		pr_crit("WFWD: request_firmware %s failed %d, using built-in patch\n",
+			WFWD_PATCH_FW_NAME, ret);
+		w->patch_fw = NULL;
+		w->patch_image = wifi_patch;
+		w->patch_size = wifi_patch_end - wifi_patch;
+	} else {
+		w->patch_image = w->patch_fw->data;
+		w->patch_size = w->patch_fw->size;
+	}
+
+	ret = request_firmware(&w->ram_fw, WFWD_RAM_FW_NAME, w->dev);
+	if (ret) {
+		pr_crit("WFWD: request_firmware %s failed %d, using built-in RAM code\n",
+			WFWD_RAM_FW_NAME, ret);
+		w->ram_fw = NULL;
+		w->ram_image = wifi_ram_code;
+		w->ram_size = wifi_ram_code_end - wifi_ram_code;
+	} else {
+		w->ram_image = w->ram_fw->data;
+		w->ram_size = w->ram_fw->size;
+	}
+
+	ret = devm_add_action_or_reset(w->dev, wfwdl_release_firmware, w);
+	if (ret)
+		return ret;
+
+	pr_crit("WFWD: firmware patch=%s/%zu ram=%s/%zu\n",
+		w->patch_fw ? "file" : "builtin", w->patch_size,
+		w->ram_fw ? "file" : "builtin", w->ram_size);
+	return 0;
 }
 
 /* Vendor wlanDownloadPatch(): the CONSYS ROM patch loaded by consys-init is
@@ -3616,8 +3894,9 @@ static int wfwdl_patch_status(struct wfwdl *w, u8 *status)
 
 static int wfwdl_download_patch(struct wfwdl *w)
 {
+	const u8 *image = w->patch_image;
 	const u8 *body;
-	u32 len = wifi_patch_end - wifi_patch;
+	u32 len = w->patch_size;
 	u32 body_len, off, chunk;
 	u8 status = 0;
 	u8 payload[12];
@@ -3639,7 +3918,7 @@ static int wfwdl_download_patch(struct wfwdl *w)
 
 	if (len <= PATCH_FORMAT_HDR_SZ)
 		return -EINVAL;
-	body = wifi_patch + PATCH_FORMAT_HDR_SZ;
+	body = image + PATCH_FORMAT_HDR_SZ;
 	body_len = len - PATCH_FORMAT_HDR_SZ;
 
 	seq = w->seq;
@@ -3685,13 +3964,14 @@ static int wfwdl_download_patch(struct wfwdl *w)
 static int wfwdl_parse_fw(struct wfwdl *w, struct fwdl_region *regions,
 			  int *num)
 {
+	const u8 *image = w->ram_image;
 	const u8 *common, *reg;
-	u32 fw_len = wifi_ram_code_end - wifi_ram_code;
+	u32 fw_len = w->ram_size;
 	u32 i, n, off;
 
 	if (fw_len < TAILER_COMMON_SZ)
 		return -EINVAL;
-	common = wifi_ram_code + fw_len - TAILER_COMMON_SZ;
+	common = image + fw_len - TAILER_COMMON_SZ;
 	n = common[2];
 	if (!n || n > MAX_FWDL_REGIONS ||
 	    fw_len < TAILER_COMMON_SZ + n * TAILER_REGION_SZ)
@@ -3710,9 +3990,9 @@ static int wfwdl_parse_fw(struct wfwdl *w, struct fwdl_region *regions,
 		regions[i].len = p[20] | (p[21] << 8) | (p[22] << 16) |
 				 ((u32)p[23] << 24);
 		regions[i].feature = p[24];
-		regions[i].payload = wifi_ram_code + off;
+		regions[i].payload = image + off;
 		off += regions[i].len;
-		if (off > (u32)(reg - wifi_ram_code))
+		if (off > (u32)(reg - image))
 			return -EINVAL;
 	}
 	*num = n;
@@ -3866,11 +4146,52 @@ static const struct ieee80211_channel wfwdl_channels_2ghz[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2484, .hw_value = 14 },
 };
 
+/* Common 5 GHz channels. [UNVERIFIED on hardware/board RF/regulatory] */
+static const struct ieee80211_channel wfwdl_channels_5ghz[] = {
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5200, .hw_value = 40 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5220, .hw_value = 44 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5240, .hw_value = 48 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5260, .hw_value = 52 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5280, .hw_value = 56 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5300, .hw_value = 60 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5320, .hw_value = 64 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5500, .hw_value = 100 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5520, .hw_value = 104 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5540, .hw_value = 108 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5560, .hw_value = 112 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5580, .hw_value = 116 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5600, .hw_value = 120 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5620, .hw_value = 124 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5640, .hw_value = 128 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5660, .hw_value = 132 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5680, .hw_value = 136 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5700, .hw_value = 140 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5720, .hw_value = 144 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5745, .hw_value = 149 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5765, .hw_value = 153 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5785, .hw_value = 157 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5805, .hw_value = 161 },
+	{ .band = NL80211_BAND_5GHZ, .center_freq = 5825, .hw_value = 165 },
+};
+
 static const struct ieee80211_rate wfwdl_rates[] = {
 	{ .bitrate = 10 },
 	{ .bitrate = 20 },
 	{ .bitrate = 55 },
 	{ .bitrate = 110 },
+	{ .bitrate = 60 },
+	{ .bitrate = 90 },
+	{ .bitrate = 120 },
+	{ .bitrate = 180 },
+	{ .bitrate = 240 },
+	{ .bitrate = 360 },
+	{ .bitrate = 480 },
+	{ .bitrate = 540 },
+};
+
+/* 5 GHz OFDM-only rates. [UNVERIFIED on hardware] */
+static const struct ieee80211_rate wfwdl_rates_5g[] = {
 	{ .bitrate = 60 },
 	{ .bitrate = 90 },
 	{ .bitrate = 120 },
@@ -4167,6 +4488,15 @@ static int wfwdl_wiphy_init(struct wfwdl *w)
 	priv->band.n_bitrates = ARRAY_SIZE(priv->rates);
 	wiphy->bands[NL80211_BAND_2GHZ] = &priv->band;
 
+	memcpy(priv->channels_5g, wfwdl_channels_5ghz, sizeof(priv->channels_5g));
+	memcpy(priv->rates_5g, wfwdl_rates_5g, sizeof(priv->rates_5g));
+	memset(&priv->band_5g, 0, sizeof(priv->band_5g));
+	priv->band_5g.channels = priv->channels_5g;
+	priv->band_5g.n_channels = ARRAY_SIZE(priv->channels_5g);
+	priv->band_5g.bitrates = priv->rates_5g;
+	priv->band_5g.n_bitrates = ARRAY_SIZE(priv->rates_5g);
+	wiphy->bands[NL80211_BAND_5GHZ] = &priv->band_5g;
+
 	ret = wiphy_register(wiphy);
 	if (ret) {
 		pr_crit("WFWD: wiphy_register failed %d\n", ret);
@@ -4405,11 +4735,13 @@ static int wfwdl_probe(struct platform_device *pdev)
 	if (!w)
 		return -ENOMEM;
 	w->dev = &pdev->dev;
+	w->irq = -1;
 	w->seq = 1;		/* vendor nicIncreaseCmdSeqNum() starts at 1 */
 	atomic_set(&w->mgmt_sn, 0);	/* vendor nicTxSetMngPacket() u2SwSn */
 	mutex_init(&w->cmd_mutex);
 	spin_lock_init(&w->cmd_ring_lock);
 	mutex_init(&w->scan_mutex);
+	mutex_init(&w->rx_lock);
 	init_completion(&w->scan_wait);
 	init_completion(&w->conn.wait);
 	init_completion(&w->conn.ch_wait);
@@ -4471,6 +4803,10 @@ static int wfwdl_probe(struct platform_device *pdev)
 	}
 	pr_crit("WFWD: probe csr=0x%llx sync0=0x%x\n",
 		(unsigned long long)res->start, rd(w, CONNAC_SW_SYNC0));
+
+	ret = wfwdl_load_firmware(w);
+	if (ret)
+		goto err_unmap;
 
 	w->tx_desc = dma_alloc_coherent(&pdev->dev,
 			TX_RING_SZ * sizeof(*w->tx_desc), &w->tx_desc_dma,
@@ -4542,6 +4878,27 @@ static int wfwdl_probe(struct platform_device *pdev)
 			ret = wfwdl_netdev_init(w);
 			if (ret)
 				goto err_free;
+
+			w->irq = platform_get_irq(pdev, 0);
+			if (w->irq < 0) {
+				pr_crit("WFWD: no wifi IRQ in DT, polling only (%d)\n",
+					w->irq);
+				w->irq = -1;
+			} else {
+				ret = devm_request_threaded_irq(&pdev->dev,
+					w->irq, NULL, wfwdl_irq_thread,
+					IRQF_SHARED | IRQF_ONESHOT,
+					"wifi-fwdl", w);
+				if (ret) {
+					pr_crit("WFWD: request_irq %d failed %d, polling only\n",
+						w->irq, ret);
+					w->irq = -1;
+				} else {
+					pr_crit("WFWD: WPDMA IRQ %d registered, polling remains enabled\n",
+						w->irq);
+				}
+			}
+
 			schedule_delayed_work(&w->poll_work,
 					      msecs_to_jiffies(10));
 			platform_set_drvdata(pdev, w);

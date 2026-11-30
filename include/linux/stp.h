@@ -13,6 +13,7 @@
 #ifndef _LINUX_STP_H
 #define _LINUX_STP_H
 
+#include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -52,6 +53,7 @@ struct stp_host {
 	struct list_head node;
 	struct list_head clients;
 	struct mutex lock;
+	struct completion ready;	/* completed after hub calls ops->open() */
 	void *priv;
 };
 
@@ -82,6 +84,15 @@ void stp_host_event(struct stp_host *host, enum stp_event ev);
 
 /* Client side, implemented by STP client drivers. */
 int stp_client_send(struct stp_client *cl, const void *buf, size_t len);
+
+/* Shared WMT command engine on STP_CHAN_WMT.  Commands are serialised and
+ * the matching event payload (or its first *resp_len bytes) is returned.
+ */
+int stp_wmt_cmd(struct stp_host *host, const void *cmd, size_t cmd_len,
+		u8 expect_opcode, void *resp, size_t *resp_len);
+
+/* Convenience wrapper: FUNC_CTRL(drv, on) == 0 on status-0 acknowledgement. */
+int stp_wmt_func_ctrl(struct stp_host *host, u8 drv, u8 on);
 
 /* Bus, used by the DT hub. */
 int stp_driver_register(struct stp_driver *drv);

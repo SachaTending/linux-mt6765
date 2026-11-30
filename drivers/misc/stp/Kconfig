@@ -6,6 +6,16 @@ config MTK_STP
 	  clients (WMT, BT, FM, GPS channels).  A DT hub binds client nodes
 	  to the registered host.
 
+config MTK_STP_BTIF
+	tristate "STP host over MT6765 BTIF (DMA vFIFO)"
+	depends on MTK_STP
+	select CRC_CCITT
+	help
+	  Real CONSYS transport: BTIF register block plus TX/RX APDMA vFIFOs.
+	  Implements vendor STP full-mode framing (4-byte header, payload,
+	  CRC-16) and switches CONSYS to STP_BTIF_FULL through WMT.  Binds to
+	  the stock "mediatek,btif" DT node.
+
 config MTK_STP_LOOPBACK
 	tristate "STP loopback host (test only)"
 	depends on MTK_STP
@@ -27,3 +37,14 @@ config MTK_STP_WIFI_CLIENT
 	  Control-plane-only Wi-Fi client: verifies CONSYS readiness and sends
 	  WMT FUNC_CTRL(WMT/WIFI, ON) on the WMT STP channel.  It does not
 	  register a netdev or touch the AXI HIF.
+
+config MTK_STP_BT_BLUEZ
+	tristate "Bluetooth HCI over STP channel 0 (BlueZ mode)"
+	depends on MTK_STP && BT
+	help
+	  Registers an hci_dev bound to an STP client on channel 0 and carries
+	  H4 frames directly between BlueZ and CONSYS.  This is the in-kernel
+	  equivalent of the vendor "bluez" STP flag; no /dev/stpbt is needed.
+	  BT function power-on is done with WMT FUNC_CTRL(BT, ON).
+
+	  If unsure, say N.

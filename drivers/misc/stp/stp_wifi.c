@@ -41,6 +41,8 @@
 bool stp_wifi_enabled;
 EXPORT_SYMBOL_GPL(stp_wifi_enabled);
 
+extern bool consys_init_ready;
+
 struct stp_wifi {
 	struct stp_client *cl;
 	struct device *dev;
@@ -98,11 +100,16 @@ static void stp_wifi_work(struct work_struct *work)
 	/*
 	 * consys-init is itself a deferred probe and can be retried after the
 	 * STP hub, so LINK_UP may arrive before mcu+0x600 reaches 0x1d1e.
-	 * Retry quietly instead of aborting on the first read.
+	 * Do not count retries until consys-init has completed; on some boots
+	 * ROM patch/FWDL takes longer than the old fixed 3 s window.
 	 */
 	if (w->mcu && readl(w->mcu + CONSYS_MCU_READY_OFFSET) !=
 	    CONSYS_READY_EXPECTED) {
-		if (++w->ready_retries < CONSYS_READY_RETRIES) {
+		if (!consys_init_ready)
+			w->ready_retries = 0;
+		else
+			w->ready_retries++;
+		if (!consys_init_ready || w->ready_retries < CONSYS_READY_RETRIES) {
 			schedule_delayed_work(&w->work,
 					      msecs_to_jiffies(CONSYS_READY_RETRY_MS));
 			return;

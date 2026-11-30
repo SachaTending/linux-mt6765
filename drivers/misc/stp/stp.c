@@ -8,7 +8,9 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
+#include <linux/string.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -16,6 +18,8 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/stp.h>
+
+#include "stp_wmt.h"
 
 static LIST_HEAD(stp_hosts);
 static DEFINE_MUTEX(stp_hosts_lock);
@@ -27,6 +31,7 @@ int stp_host_register(struct stp_host *host)
 
 	mutex_init(&host->lock);
 	INIT_LIST_HEAD(&host->clients);
+	init_completion(&host->ready);
 
 	mutex_lock(&stp_hosts_lock);
 	list_add_tail(&host->node, &stp_hosts);
@@ -72,11 +77,128 @@ struct stp_host *stp_host_get_by_node(const struct device_node *np)
 }
 EXPORT_SYMBOL_GPL(stp_host_get_by_node);
 
+/* Minimal shared WMT command engine.  Vendor WMT serialises commands on
+ * channel 4, so a single completion is enough here.  Events are mirrored to
+ * all channel-4 clients below, so the helper never steals a client's event.
+ */
+#define STP_WMT_RESP_MAX	64
+
+static DEFINE_MUTEX(stp_wmt_lock);
+static DECLARE_COMPLETION(stp_wmt_done);
+static u8 stp_wmt_resp[STP_WMT_RESP_MAX];
+static size_t stp_wmt_resp_len;
+static u8 stp_wmt_expect;
+static bool stp_wmt_waiting;
+static struct stp_host *stp_wmt_wait_host;
+
+static void stp_wmt_notify(struct stp_host *host, const void *buf, size_t len)
+{
+	const struct wmt_pkt *pkt = buf;
+
+	if (len < WMT_HDR_LEN || pkt->type != WMT_PKT_TYPE_EVENT)
+		return;
+
+	/* The loopback hub and the real BTIF hub both emit channel-4 events;
+	 * never let one satisfy the other's pending command. */
+	if (!stp_wmt_waiting || host != stp_wmt_wait_host) {
+		pr_crit_ratelimited("STP-WMT: drop event opcode=0x%02x len=%zu waiting=%d host=%d\n",
+				    pkt->opcode, len, stp_wmt_waiting,
+				    host == stp_wmt_wait_host);
+		return;
+	}
+	if (stp_wmt_expect && pkt->opcode != stp_wmt_expect) {
+		pr_crit_ratelimited("STP-WMT: ignore event opcode=0x%02x expect=0x%02x\n",
+				    pkt->opcode, stp_wmt_expect);
+		return;
+	}
+
+	stp_wmt_resp_len = min_t(size_t, len, sizeof(stp_wmt_resp));
+	memcpy(stp_wmt_resp, buf, stp_wmt_resp_len);
+	pr_crit("STP-WMT: matched opcode=0x%02x len=%zu\n",
+		pkt->opcode, len);
+	complete(&stp_wmt_done);
+}
+
+int stp_wmt_cmd(struct stp_host *host, const void *cmd, size_t cmd_len,
+		u8 expect_opcode, void *resp, size_t *resp_len)
+{
+	unsigned long timeout;
+	int ret;
+
+	if (!host || !host->ops || !host->ops->xmit || !cmd || !cmd_len)
+		return -EINVAL;
+
+	mutex_lock(&stp_wmt_lock);
+	reinit_completion(&stp_wmt_done);
+	memset(stp_wmt_resp, 0, sizeof(stp_wmt_resp));
+	stp_wmt_resp_len = 0;
+	stp_wmt_expect = expect_opcode;
+	stp_wmt_wait_host = host;
+	stp_wmt_waiting = true;
+
+	ret = host->ops->xmit(host, STP_CHAN_WMT, cmd, cmd_len);
+	/* Transports return the number of bytes accepted; only negatives are
+	 * errors here. */
+	if (ret < 0)
+		goto out;
+	ret = 0;
+
+	timeout = wait_for_completion_timeout(&stp_wmt_done,
+					      msecs_to_jiffies(10000));
+	if (!timeout) {
+		/* RX thread may deliver the response just after timeout; give it
+		 * a short grace period before declaring failure. */
+		timeout = wait_for_completion_timeout(&stp_wmt_done,
+						      msecs_to_jiffies(500));
+		if (!timeout) {
+			ret = -ETIMEDOUT;
+			goto out;
+		}
+	}
+
+	if (resp && resp_len) {
+		size_t copy = min_t(size_t, stp_wmt_resp_len, *resp_len);
+
+		memcpy(resp, stp_wmt_resp, copy);
+		*resp_len = copy;
+	}
+
+out:
+	stp_wmt_waiting = false;
+	stp_wmt_wait_host = NULL;
+	mutex_unlock(&stp_wmt_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(stp_wmt_cmd);
+
+int stp_wmt_func_ctrl(struct stp_host *host, u8 drv, u8 on)
+{
+	u8 cmd[WMT_HDR_LEN + WMT_FUNC_CTRL_PARAM_LEN] = {
+		WMT_PKT_TYPE_CMD, WMT_OPCODE_FUNC_CTRL,
+		WMT_FUNC_CTRL_PARAM_LEN, 0, drv, on
+	};
+	u8 resp[WMT_HDR_LEN + WMT_STS_LEN];
+	size_t rlen = sizeof(resp);
+	int ret;
+
+	ret = stp_wmt_cmd(host, cmd, sizeof(cmd), WMT_OPCODE_FUNC_CTRL,
+			  resp, &rlen);
+	if (ret)
+		return ret;
+	if (rlen < WMT_HDR_LEN + WMT_STS_LEN)
+		return -EIO;
+	return resp[WMT_HDR_LEN] ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(stp_wmt_func_ctrl);
+
 int stp_host_rx(struct stp_host *host, u8 chan, const void *buf, size_t len)
 {
 	struct stp_client *cl, *dst = NULL;
 	const struct stp_client_ops *ops = NULL;
 	int ret = -ENODEV;
+
+	if (chan == STP_CHAN_WMT)
+		stp_wmt_notify(host, buf, len);
 
 	mutex_lock(&host->lock);
 	list_for_each_entry(cl, &host->clients, node) {
@@ -276,6 +398,15 @@ static int stp_hub_probe(struct platform_device *pdev)
 	}
 	hub->host = host;
 
+	if (host->ops->open) {
+		ret = host->ops->open(host);
+		if (ret) {
+			if (ret != -EPROBE_DEFER)
+				dev_err(&pdev->dev, "STP host open failed: %d\n", ret);
+			return ret;
+		}
+	}
+
 	for_each_available_child_of_node(np, child) {
 		u32 chan;
 
@@ -292,20 +423,22 @@ static int stp_hub_probe(struct platform_device *pdev)
 		list_add_tail(&cl->hub_node, &hub->clients);
 	}
 
-	if (host->ops->open) {
-		ret = host->ops->open(host);
-		if (ret) {
-			dev_err(&pdev->dev, "STP host open failed: %d\n", ret);
-			goto err_clients;
-		}
-	}
+	/* Clients such as the BT HCI driver may already be open and waiting
+	 * for the link before this point. */
+	complete(&host->ready);
 	stp_host_event(host, STP_EVENT_LINK_UP);
 	pr_crit("STP: hub bound to %s\n", dev_name(host->dev));
 	return 0;
 
 err_clients:
-	list_for_each_entry(cl, &hub->clients, hub_node)
-		stp_client_destroy(cl);
+	{
+		struct stp_client *tmp;
+
+		list_for_each_entry_safe(cl, tmp, &hub->clients, hub_node)
+			stp_client_destroy(cl);
+	}
+	if (host->ops->close)
+		host->ops->close(host);
 	return ret;
 }
 

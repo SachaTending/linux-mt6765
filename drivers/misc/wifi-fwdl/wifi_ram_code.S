@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MT6765 Wi-Fi RAM code, linked directly into the driver.
+ * MT6765 Wi-Fi RAM code linked into the driver as a fallback.
  *
- * No request_firmware(), no /lib/firmware, no mounted rootfs: probe runs
- * before userland exists.  Path is relative to the kernel build directory.
+ * request_firmware("mediatek/consys/WIFI_RAM_CODE_soc1_0_1_1.bin") is tried
+ * first; this copy is used when no firmware file is available.  Path is
+ * relative to the kernel build directory.
  */
 	.section .rodata, "a"
 	.balign 4
