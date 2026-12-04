@@ -115,6 +115,24 @@
 		compatible = "stp-host,loopback";
 	};
 
+	bat_profile: battery {
+		compatible = "simple-battery";
+
+		/* 5000 mAh Nominal Capacity */
+		charge-full-design-microamp-hours = <5000000>;
+
+		/* BN56 typical internal voltage parameters */
+		voltage-min-design-microvolt = <3400000>; // 3.4V Empty cut-off
+		voltage-max-design-microvolt = <4400000>; // 4.4V Max charge voltage
+
+		/* Operating temperature constraints (typical Li-Polymer) */
+		over-temperature-threshold-alert = <45000>; // 45°C
+		under-temperature-threshold-alert = <0>;     // 0°C
+
+		/* Internal resistance framework if using exact fuel gauge monitoring */
+		internal-resistance-micro-ohms = <100000>;
+	};
+
 	stp_hub {
 		compatible = "stp-hub";
 		stp-host = <&stp_loopback>;
@@ -153,6 +171,13 @@
 		bt@0 {
 			reg = <0>;
 			compatible = "stp-client,bt";
+		};
+
+		/* [CODE] Userspace WMT/BT experiments over /dev/stpN.  This raw
+		 * client sees WMT (channel 4) frames on the real BTIF host. */
+		raw_wmt@4 {
+			reg = <4>;
+			compatible = "stp-client,raw";
 		};
 	};
 
@@ -514,6 +539,22 @@
 		regulator-enable-ramp-delay = <264>;
 
 	};
+
+	usb_p2_vbus: regulator-usb-p2-vbus {
+		compatible = "regulator-fixed";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+	};
+
+	panel {
+		compatible = "nokia,roo";
+		/*backlight = <&mt6370_backlight>;*/
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi_out>;
+			};
+		};
+	};
 };
 
 &dvfsrc {
@@ -525,16 +566,6 @@
 
 &dsi {
 	status = "okay";
-	panel@0 {
-		compatible = "nokia,roo";
-		reg = <0>;
-		backlight = <&mt6370_backlight>;
-		port {
-			panel_in: endpoint {
-				remote-endpoint = <&dsi_out>;
-			};
-		};
-	};
 
 	port {
 		dsi_out: endpoint {
@@ -618,14 +649,19 @@
 &i2c3 {
 	status = "okay";
 
-	pinctrl-0 = <&i2c3_pins>;
-	pinctrl-names = "default";
+	clock-frequency = <100000>;
+};
+
+&i2c4 {
+	status = "okay";
 
 	clock-frequency = <100000>;
 };
 
 &i2c5 {
 	status = "okay";
+
+	mediatek,use-push-pull;
 
 	pinctrl-0 = <&i2c5_pins>;
 	pinctrl-names = "default";
@@ -743,13 +779,14 @@
 			};
 		};
 	};
+
+	charger: charger@6b {
+		compatible = "ti,bq";
+	};
 };
 
 &i2c6 {
 	status = "okay";
-
-	pinctrl-0 = <&i2c6_pins>;
-	pinctrl-names = "default";
 
 	clock-frequency = <100000>;
 };
@@ -826,7 +863,7 @@
 		pins-bus {
 			pinmux = <PINMUX_GPIO48__FUNC_SCL5>,
 				 <PINMUX_GPIO49__FUNC_SDA5>;
-			bias-pull-up;
+			/*bias-disable;*/
 			input-enable;
 		};
 	};
@@ -959,7 +996,7 @@
 &usb2 {
   status = "okay";
 
-  dr_mode = "otg";
+  dr_mode = "peripheral";
   maximum-speed = "high-speed";
   pinctrl-0 = <&usb_pins>;
   pinctrl-names = "default";
@@ -970,7 +1007,8 @@
     compatible = "gpio-usb-b-connector", "usb-b-connector";
     type = "micro";
     id-gpios = <&pio 41 GPIO_ACTIVE_HIGH>;
-    vbus-supply = <&mt6370_otg_vbus>;
+    /*vbus-supply = <&mt6370_otg_vbus>;*/
+    vbus-supply = <&usb_p2_vbus>;
   };
 };
 
@@ -984,6 +1022,13 @@
 };
 
 &iommu {
-	status = "disabled";
+	status = "okay";
 };
 
+&auxadc {
+	status = "okay";
+};
+
+&thermal {
+	status = "okay";
+};

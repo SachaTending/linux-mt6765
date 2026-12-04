@@ -48,6 +48,12 @@ EXPORT_SYMBOL_GPL(consys_init_ready);
 #define CONSYS_AP_RGU_SW_RST_BIT	BIT(12)
 #define CONSYS_AP_RGU_RST_KEY		(0x88 << 24)
 
+/* [CODE] Vendor mt6765.c:607,712 toggles conn_clk_dis (AP-to-CONNSYS bus clock
+ * gate) at SPM TOP1_PWR_CTRL bit 4. This is separate from the optional CCF
+ * "conn" clock. */
+#define CONSYS_SPM_TOP1_PWR_CTRL_OFFSET	0x32c
+#define CONSYS_SPM_CONN_CLK_DIS_BIT	BIT(4)
+
 #define CONSYS_TOPCKGEN_EMI_REMAP_OFFSET		0x380
 #define CONSYS_TOPCKGEN_EMI_PERI_REMAP_OFFSET	0x388
 #define CONSYS_PERISYS_PHYS			0x10003000
@@ -336,6 +342,23 @@ static void consys_set_reset(struct consys_init *c, bool assert)
 	writel(val, c->ap_rgu + CONSYS_AP_RGU_SW_RST_OFFSET);
 }
 
+static void consys_set_bus_clock(struct consys_init *c, bool enable)
+{
+	u32 val;
+
+	if (!c->spm)
+		return;
+
+	val = readl(c->spm + CONSYS_SPM_TOP1_PWR_CTRL_OFFSET);
+	if (enable)
+		val &= ~CONSYS_SPM_CONN_CLK_DIS_BIT;
+	else
+		val |= CONSYS_SPM_CONN_CLK_DIS_BIT;
+	writel(val, c->spm + CONSYS_SPM_TOP1_PWR_CTRL_OFFSET);
+	if (enable)
+		udelay(1);
+}
+
 static int consys_wait_ip_version(struct consys_init *c)
 {
 	int i;
@@ -604,6 +627,9 @@ static int consys_probe(struct platform_device *pdev)
 		}
 	}
 
+	/* [CODE] Vendor mt6765: clear conn_clk_dis bit4 @ SPM TOP1_PWR_CTRL. */
+	consys_set_bus_clock(c, true);
+
 	ret = consys_wait_ip_version(c);
 	if (ret)
 		goto err_disable_clk;
@@ -630,6 +656,7 @@ static int consys_probe(struct platform_device *pdev)
 
 err_disable_clk:
 	consys_set_reset(c, true);
+	consys_set_bus_clock(c, false);
 	if (c->clk)
 		clk_disable_unprepare(c->clk);
 err_disable_vcn33:
@@ -657,6 +684,7 @@ static void consys_remove(struct platform_device *pdev)
 		pinctrl_select_state(c->pctl, c->gps_lna_init);
 
 	consys_set_reset(c, true);
+	consys_set_bus_clock(c, false);
 
 	if (c->clk)
 		clk_disable_unprepare(c->clk);

@@ -40,6 +40,10 @@ struct stp_host_ops {
 	void (*close)(struct stp_host *host);
 	int  (*xmit)(struct stp_host *host, u8 chan,
 		     const void *buf, size_t len);
+	/* Optional: nudge RX/drain while waiting for a response. */
+	void (*poll)(struct stp_host *host);
+	/* Optional: dump transport state to kernel log (for WMT timeout debug). */
+	void (*dump)(struct stp_host *host);
 };
 
 struct stp_client_ops {
@@ -89,7 +93,8 @@ int stp_client_send(struct stp_client *cl, const void *buf, size_t len);
  * the matching event payload (or its first *resp_len bytes) is returned.
  */
 int stp_wmt_cmd(struct stp_host *host, const void *cmd, size_t cmd_len,
-		u8 expect_opcode, void *resp, size_t *resp_len);
+		u8 expect_opcode, void *resp, size_t *resp_len,
+		unsigned int timeout_ms);
 
 /* Convenience wrapper: FUNC_CTRL(drv, on) == 0 on status-0 acknowledgement. */
 int stp_wmt_func_ctrl(struct stp_host *host, u8 drv, u8 on);

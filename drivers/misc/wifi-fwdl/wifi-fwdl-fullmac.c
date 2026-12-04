@@ -453,12 +453,25 @@ struct wfwdl_cmd_ch_privilege {
 #define CONN_WAIT_TIMEOUT_MS		3000
 #define PROBE_WAIT_TIMEOUT_MS		1200
 
+/* 802.11 IE IDs / HT capability bits used for HT20 STA bring-up. */
+#define WLAN_EID_HT_CAPABILITY		45
+#define WLAN_EID_HT_OPERATION		61
+/* HT20 1x1: SGI20 + SM power save disabled (1 spatial stream). */
+#define WFWD_HT_CAP_INFO		(BIT(5) | (3 << 2))
+#define WFWD_HT_AMPDU_PARAM		0x03	/* 64K A-MPDU, no MSS restriction */
+#define WFWD_HT_TX_RATE_INFO		0x00000001 /* SUP_MCS_TX_SET_DEFINED */
+#define WFWD_HT_OP_INFO1_STA_CHNL_WIDTH	BIT(2)
+#define WFWD_HT_OP_INFO1_SCO		(BIT(0) | BIT(1))
+
 /* Bring-up diagnostics: send a raw ARP data probe and a directed probe
  * request during connect.  Off by default because the probe request can add
  * ~1.2 s to every connect attempt.
  */
 static bool wfwdl_diag_probe;
 module_param_named(diag_probe, wfwdl_diag_probe, bool, 0644);
+/* HT20 1x1: enabled by default (user confirmed AP/firmware path ok); can be disabled via wfwdl.ht=0 for debug. */
+static bool wfwdl_ht = true;
+module_param_named(ht, wfwdl_ht, bool, 0644);
 #define MGMT_HDR_LEN			24
 #define AUTH_HDR_LEN			(MGMT_HDR_LEN + 6)
 
@@ -759,13 +772,23 @@ struct wfwdl {
 		u8 channel;	/* hw_value from cfg80211 connect request */
 		u8 *ie;
 		u32 ie_len;
-		u16 capability;
+		u16 capability;		/* our STA capability in assoc req */
+		u16 ap_capab;		/* AP capability from assoc resp */
 		u16 assoc_id;
 		u8 state;	/* 0 idle, 1 auth2, 2 auth4, 3 assoc, 4 up */
 		u8 auth_transaction;
 		u8 resp_status;
 		u8 *resp_ie;
 		u32 resp_ie_len;
+		/* HT20 state parsed from AP assoc response; protected by cmd_mutex. */
+		bool ht;
+		u16 ht_cap_info;
+		u8 ht_ampdu_param;
+		u8 ht_mcs[10];
+		u16 ht_ext_cap;
+		u32 ht_txbf;
+		u8 ht_asel;
+		u8 ht_op_info1;
 		struct work_struct work;
 		struct completion wait;
 		struct completion ch_wait;	/* EVENT_ID_CH_PRIVILEGE grant */
@@ -862,7 +885,10 @@ static void fill_rxd(struct fwdl_rxd *d, dma_addr_t pa, u32 len)
 {
 	d->sdptr0 = lower_32_bits(pa);
 	d->w1 = ((len & 0x3fff) << 16) | BIT(30);
-	d->sdptr1 = 0;
+	/* Vendor kal_pdma.c stores DMA bits 32..35 in SDPtr1 for RX too.
+	 * Leaving this zero breaks buffers allocated above 4 GiB.
+	 */
+	d->sdptr1 = upper_32_bits(pa) & 0xf;
 	d->rxinfo = 0;
 	d->w1 &= ~BIT(31);
 }
@@ -1400,7 +1426,8 @@ static int wfwdl_tx_mgmt_cmd(struct wfwdl *w, const u8 *frame, u32 len,
 static int wfwdl_tx_data_frame(struct wfwdl *w, const u8 *frame, u32 len,
 			       bool mgmt, bool protect, u16 *sn_out)
 {
-	u32 idx, next, val, frame_dma, pa;
+	u32 idx, next, val;
+	dma_addr_t frame_dma;
 	u8 *txd;
 	u16 sn;
 	int i;
@@ -1437,10 +1464,13 @@ static int wfwdl_tx_data_frame(struct wfwdl *w, const u8 *frame, u32 len,
 
 	put_le16(txd + TX_MAC_TXD_SZ, WFWD_MSDU_ID | WFWD_MSDU_ID_VLD);
 	put_le32(txd + TX_MAC_TXD_SZ + 8, lower_32_bits(frame_dma));
-	pa = lower_32_bits(frame_dma);
+	/* Vendor fillTxDescAppendByHostV2() keeps the full 64-bit address:
+	 * addr2 carries DMA bits 32..34.  Using lower_32_bits() here makes
+	 * firmware read from the wrong (low) address on >4 GiB buffers.
+	 */
 	put_le16(txd + TX_MAC_TXD_SZ + 12,
 		 (len & WFWD_TXD_LEN_MASK_V2) |
-		 (((pa >> WFWD_TXD_ADDR2_SHIFT) & 0x7) << 12) |
+		 (((frame_dma >> WFWD_TXD_ADDR2_SHIFT) & 0x7) << 12) |
 		 WFWD_TXD_LEN_ML_V2);
 	/* mac80211 TX status completion matches this sequence in TX_DONE. */
 	sn = atomic_inc_return(&w->mgmt_sn) & WFWD_TX_SN_MASK;
@@ -1791,6 +1821,15 @@ static int wfwdl_cmd_set_bss_info(struct wfwdl *w, const u8 *ssid, u8 ssid_len,
 {
 	struct wfwdl_cmd_set_bss_info cmd;
 	u8 *rlm = cmd.rlm_param;
+	bool ht;
+	u16 ap_capab;
+	u8 ht_op_info1;
+
+	mutex_lock(&w->cmd_mutex);
+	ht = w->conn.ht;
+	ap_capab = w->conn.ap_capab;
+	ht_op_info1 = w->conn.ht_op_info1;
+	mutex_unlock(&w->cmd_mutex);
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.bss_index = WFWD_BSS_INDEX;
@@ -1818,6 +1857,15 @@ static int wfwdl_cmd_set_bss_info(struct wfwdl *w, const u8 *ssid, u8 ssid_len,
 	rlm[1] = 1;			/* ENUM_BAND_2G4 */
 	rlm[2] = channel;
 	rlm[3] = 0;			/* CH_SCO_SCN / 20 MHz */
+	if (ht) {
+		/* HT20: honour AP HT operation info1 (SCO/STA channel width).
+		 * Force 20 MHz for now (we only advertise HT20).
+		 */
+		rlm[12] = ht_op_info1 & ~WFWD_HT_OP_INFO1_STA_CHNL_WIDTH;
+		rlm[12] &= ~WFWD_HT_OP_INFO1_SCO;
+	}
+	rlm[13] = ap_capab & WLAN_CAPABILITY_SHORT_PREAMBLE ? 1 : 0;
+	rlm[14] = ap_capab & WLAN_CAPABILITY_SHORT_SLOT_TIME ? 1 : 0;
 	rlm[20] = 1;			/* ucTxNss */
 	rlm[21] = 1;			/* ucRxNss */
 
@@ -1828,6 +1876,25 @@ static int wfwdl_cmd_update_sta(struct wfwdl *w, const u8 *bssid,
 				u16 assoc_id, u8 state)
 {
 	struct wfwdl_cmd_update_sta cmd;
+	bool ht;
+	u16 ht_cap_info;
+	u8 ht_ampdu_param;
+	u8 ht_mcs[10];
+	u16 ht_ext_cap;
+	u32 ht_txbf;
+	u8 ht_asel;
+	u8 ht_op_info1;
+
+	mutex_lock(&w->cmd_mutex);
+	ht = w->conn.ht;
+	ht_cap_info = w->conn.ht_cap_info;
+	ht_ampdu_param = w->conn.ht_ampdu_param;
+	memcpy(ht_mcs, w->conn.ht_mcs, sizeof(ht_mcs));
+	ht_ext_cap = w->conn.ht_ext_cap;
+	ht_txbf = w->conn.ht_txbf;
+	ht_asel = w->conn.ht_asel;
+	ht_op_info1 = w->conn.ht_op_info1;
+	mutex_unlock(&w->cmd_mutex);
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.sta_index = WFWD_STA_INDEX_AP;
@@ -1842,6 +1909,29 @@ static int wfwdl_cmd_update_sta(struct wfwdl *w, const u8 *bssid,
 	cmd.sta_state = state;		/* STA_STATE_2/3 */
 	cmd.wlan_index = WFWD_WLAN_INDEX;
 	cmd.bmc_wlan_index = WTBL_RESERVED_ENTRY;
+
+	if (ht) {
+		/* Peer (AP) HT capabilities, clamped to our HT20 1x1 support.
+		 * Vendor stores peer HT cap/mcs/ampdu in STA record; firmware rate
+		 * control uses them to pick HT MCS rates.
+		 */
+		cmd.mcs_set = ht_mcs[0] & 0xff;
+		cmd.sup_mcs32 = 0;
+		memcpy(cmd.rx_mcs, ht_mcs, sizeof(cmd.rx_mcs));
+		cmd.rx_mcs[0] &= 0xff;
+		memset(cmd.rx_mcs + 1, 0, sizeof(cmd.rx_mcs) - 1);
+		cmd.rx_highest_rate = 0;
+		cmd.tx_rate_info = WFWD_HT_TX_RATE_INFO;
+		cmd.ht_cap_info = ht_cap_info & WFWD_HT_CAP_INFO;
+		cmd.ht_ext_cap = ht_ext_cap;
+		cmd.tx_beamforming = ht_txbf;
+		cmd.ampdu_param = ht_ampdu_param;
+		cmd.asel_cap = ht_asel;
+		pr_crit("WFWD: HT STA state=%u cap=0x%04x ampdu=0x%02x mcs0=0x%02x op1=0x%02x\n",
+			state, cmd.ht_cap_info, cmd.ampdu_param, cmd.mcs_set,
+			ht_op_info1);
+	}
+
 	return wfwdl_send_cmd(w, CMD_ID_UPDATE_STA_RECORD, &cmd, sizeof(cmd));
 }
 
@@ -1995,6 +2085,10 @@ static u32 wfwdl_build_arp_probe(u8 *buf, const u8 *sa, const u8 *da)
  * rates; a frame with only the RSN IE is rejected by APs (hostapd returns
  * status 1 Unspecified Failure).  mac80211 adds these, which is why the
  * softmac path associated but the host-composed one did not.
+ *
+ * We also advertise an HT20 (1x1, SGI20, MCS0-7) capability so the AP can
+ * negotiate 11n rates.  The full STA-record HT fields are filled from the
+ * AP's assoc-response HT IEs after association succeeds.
  */
 static u32 wfwdl_build_assoc_req(u8 *buf, const u8 *bssid, const u8 *sa,
 				 u16 capability, const u8 *ssid, u8 ssid_len,
@@ -2031,6 +2125,27 @@ static u32 wfwdl_build_assoc_req(u8 *buf, const u8 *bssid, const u8 *sa,
 	memcpy(p, ext_rates, sizeof(ext_rates));
 	p += sizeof(ext_rates);
 
+	if (wfwdl_ht) {
+		/* HT Capabilities (802.11n, HT20 1x1).  Experimental: off by
+		 * default until AP negotiation and firmware rate control are
+		 * validated on hardware.
+		 */
+		*p++ = WLAN_EID_HT_CAPABILITY;
+		*p++ = 26;
+		put_unaligned_le16(WFWD_HT_CAP_INFO, p);
+		p += 2;
+		*p++ = WFWD_HT_AMPDU_PARAM;
+		memset(p, 0, 16);
+		p[0] = 0xff;			/* Rx MCS 0-7 */
+		put_unaligned_le32(WFWD_HT_TX_RATE_INFO, p + 12);
+		p += 16;
+		put_unaligned_le16(0, p);
+		p += 2;
+		put_unaligned_le32(0, p);
+		p += 4;
+		*p++ = 0;
+	}
+
 	if (ie_len) {
 		memcpy(p, ie, ie_len);
 		p += ie_len;
@@ -2064,6 +2179,10 @@ static void wfwdl_conn_finish(struct wfwdl *w, u16 status, bool timedout,
 	w->conn.ie_len = 0;
 	w->conn.resp_ie = NULL;
 	w->conn.resp_ie_len = 0;
+	w->conn.ht = false;
+	w->conn.ht_cap_info = 0;
+	w->conn.ht_op_info1 = 0;
+	w->conn.ap_capab = 0;
 	WRITE_ONCE(w->conn.state, 0);
 	WRITE_ONCE(w->associated, success);
 	mutex_unlock(&w->cmd_mutex);
@@ -2113,6 +2232,60 @@ static u16 wfwdl_conn_status(struct wfwdl *w)
 	return status;
 }
 
+static const u8 *wfwdl_find_ie(u8 eid, const u8 *ies, size_t ies_len)
+{
+	size_t i = 0;
+
+	while (i + 2 <= ies_len) {
+		u8 id = ies[i];
+		u8 elen = ies[i + 1];
+
+		if (i + 2 + elen > ies_len)
+			return NULL;
+		if (id == eid)
+			return ies + i;
+		i += 2 + elen;
+	}
+	return NULL;
+}
+
+static void wfwdl_parse_assoc_ht(struct wfwdl *w, const u8 *ies, size_t ies_len)
+{
+	const u8 *ie;
+
+	w->conn.ht = false;
+	w->conn.ht_cap_info = 0;
+	w->conn.ht_ampdu_param = 0;
+	memset(w->conn.ht_mcs, 0, sizeof(w->conn.ht_mcs));
+	w->conn.ht_ext_cap = 0;
+	w->conn.ht_txbf = 0;
+	w->conn.ht_asel = 0;
+	w->conn.ht_op_info1 = 0;
+
+	ie = wfwdl_find_ie(WLAN_EID_HT_CAPABILITY, ies, ies_len);
+	if (ie && ie[1] >= 26) {
+		const u8 *p = ie + 2;
+
+		w->conn.ht = true;
+		w->conn.ht_cap_info = get_unaligned_le16(p);
+		w->conn.ht_ampdu_param = p[2];
+		memcpy(w->conn.ht_mcs, p + 3, 10);
+		w->conn.ht_ext_cap = get_unaligned_le16(p + 19);
+		w->conn.ht_txbf = get_unaligned_le32(p + 21);
+		w->conn.ht_asel = p[25];
+	}
+
+	ie = wfwdl_find_ie(WLAN_EID_HT_OPERATION, ies, ies_len);
+	if (ie && ie[1] >= 22) {
+		/* struct IE_HT_OP: primary chan(1)+info1(1)+info2(2)+info3(2)+mcs[16] */
+		w->conn.ht_op_info1 = ie[2 + 1];
+	}
+	pr_crit("WFWD: assoc HT %s cap=0x%04x ampdu=0x%02x mcs0=0x%02x op1=0x%02x ies=%zu\n",
+		w->conn.ht ? "yes" : "no", w->conn.ht_cap_info,
+		w->conn.ht_ampdu_param, w->conn.ht_mcs[0], w->conn.ht_op_info1,
+		ies_len);
+}
+
 /* Authentication/association responses arrive as ordinary management frames.
  * Only accept the response matching the current FSM step.
  */
@@ -2150,19 +2323,22 @@ static void wfwdl_handle_mgmt_response(struct wfwdl *w, const u8 *frame,
 			break;
 		status = le16_to_cpu(mgmt->u.assoc_resp.status_code);
 		aid = le16_to_cpu(mgmt->u.assoc_resp.aid) & 0x3fff;
+		w->conn.ap_capab = le16_to_cpu(mgmt->u.assoc_resp.capab_info);
 		w->conn.resp_status = min_t(u16, status, U8_MAX);
 		w->conn.assoc_id = status ? 0 : aid;
 		kfree(w->conn.resp_ie);
 		w->conn.resp_ie = NULL;
 		w->conn.resp_ie_len = 0;
-		if (status || len <= MGMT_HDR_LEN + 6)
-			;
-		else {
+		if (status || len <= MGMT_HDR_LEN + 6) {
+			wfwdl_parse_assoc_ht(w, NULL, 0);
+		} else {
 			w->conn.resp_ie = kmemdup(frame + MGMT_HDR_LEN + 6,
 						  len - MGMT_HDR_LEN - 6,
 						  GFP_ATOMIC);
 			if (w->conn.resp_ie)
 				w->conn.resp_ie_len = len - MGMT_HDR_LEN - 6;
+			wfwdl_parse_assoc_ht(w, frame + MGMT_HDR_LEN + 6,
+					     len - MGMT_HDR_LEN - 6);
 		}
 		WRITE_ONCE(w->conn.state, status ? 0 : 4);
 		notify = true;
@@ -2300,6 +2476,10 @@ static void wfwdl_conn_work(struct work_struct *work)
 	len = w->conn.assoc_id;
 	mutex_unlock(&w->cmd_mutex);
 	if (wfwdl_cmd_update_sta(w, bssid, len, 2 /* STA_STATE_3 */))
+		goto fail;
+	/* Refresh BSS RLM/protection now that AP HT operation/capability are known. */
+	if (wfwdl_cmd_set_bss_info(w, ssid, ssid_len, bssid, w->conn.channel,
+				   ENCRYPTION_CCMP_KEY_ABSENT))
 		goto fail;
 
 	wfwdl_conn_finish(w, 0, false, reason);
@@ -2474,7 +2654,6 @@ static bool wfwdl_dbg_tick(u32 *cnt)
 
 static void wfwdl_report_bss(struct wfwdl *w, const u8 *buf, u16 rx_len)
 {
-	static u32 dbg_cnt;
 	u8 frame[1024] __aligned(4);
 	struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)frame;
 	struct cfg80211_inform_bss info;
@@ -2482,8 +2661,7 @@ static void wfwdl_report_bss(struct wfwdl *w, const u8 *buf, u16 rx_len)
 	struct cfg80211_bss *bss = NULL;
 	u16 pkt_type, group_vld;
 	u16 frame_len = 0, off = 0;
-	u8 raw_chan = buf[5], chan_num = 0;
-	const char *why = "rejected";
+	u8 chan_num = 0;
 
 	memset(frame, 0, sizeof(frame));
 	pkt_type = buf[2] | (buf[3] << 8);
@@ -2492,14 +2670,10 @@ static void wfwdl_report_bss(struct wfwdl *w, const u8 *buf, u16 rx_len)
 
 	if ((pkt_type & SW_PKT_TYPE_MASK) != SW_PKT_TYPE_FRAME)
 		goto out;
-	if ((buf[10] | (buf[11] << 8)) & RX_STATUS_FCS_ERROR) {
-		why = "fcs_error";
+	if ((buf[10] | (buf[11] << 8)) & RX_STATUS_FCS_ERROR)
 		goto out;
-	}
-	if (rx_len < 16) {
-		why = "short_rx_len";
+	if (rx_len < 16)
 		goto out;
-	}
 
 	off = 16;
 	if (group_vld & BIT(3))
@@ -2512,19 +2686,15 @@ static void wfwdl_report_bss(struct wfwdl *w, const u8 *buf, u16 rx_len)
 		off += 24;	/* group 3 */
 	if (buf[6] & RX_STATUS_HEADER_OFFSET)
 		off += 2;
-	if (off >= rx_len) {
-		why = "bad_offset";
+	if (off >= rx_len)
 		goto out;
-	}
 
 	frame_len = rx_len - off;
 	/* struct ieee80211_mgmt ends at the fixed header; beacons carry IEs
 	 * well past sizeof(*mgmt), so copy into a larger aligned buffer.
 	 */
-	if (frame_len < 24 + 12 || frame_len > sizeof(frame)) {
-		why = "bad_frame_len";
+	if (frame_len < 24 + 12 || frame_len > sizeof(frame))
 		goto out;
-	}
 
 	/* HAL_RX_STATUS_GET_CHNL_NUM(): ucChanFreq is offset by
 	 * HW_CHNL_NUM_MAX_4G_5G above 2.4 GHz.
@@ -2533,29 +2703,22 @@ static void wfwdl_report_bss(struct wfwdl *w, const u8 *buf, u16 rx_len)
 	if (chan_num > HW_CHNL_NUM_MAX_4G_5G)
 		chan_num -= HW_CHNL_NUM_MAX_4G_5G;
 	chan = wfwdl_find_channel(w, chan_num);
-	if (!chan) {
-		why = "bad_channel";
+	if (!chan)
 		goto out;
-	}
 
 	memcpy(frame, buf + off, frame_len);
 	if ((le16_to_cpu(mgmt->frame_control) & IEEE80211_FCTL_FTYPE) !=
-	    IEEE80211_FTYPE_MGMT) {
-		why = "not_mgmt";
+	    IEEE80211_FTYPE_MGMT)
 		goto out;
-	}
 	if (mgmt->frame_control &
-	    cpu_to_le16(IEEE80211_FCTL_FROMDS | IEEE80211_FCTL_TODS)) {
-		why = "ds_bit";
+	    cpu_to_le16(IEEE80211_FCTL_FROMDS | IEEE80211_FCTL_TODS))
 		goto out;
-	}
 
 	switch (le16_to_cpu(mgmt->frame_control) & IEEE80211_FCTL_STYPE) {
 	case IEEE80211_STYPE_BEACON:
 	case IEEE80211_STYPE_PROBE_RESP:
 		break;
 	default:
-		why = "not_beacon";
 		goto out;
 	}
 
@@ -2565,22 +2728,10 @@ static void wfwdl_report_bss(struct wfwdl *w, const u8 *buf, u16 rx_len)
 	info.boottime_ns = ktime_get_boottime_ns();
 	bss = cfg80211_inform_bss_frame_data(w->wiphy, &info, mgmt,
 					     frame_len, GFP_KERNEL);
-	why = bss ? "reported" : "inform_failed";
 
 out:
-	if (wfwdl_dbg_tick(&dbg_cnt)) {
-		pr_crit("WFWD: bss %s len=%u hdr=%16ph pt=0x%04x gv=0x%02x "
-			"chan=%u/%u hdroff=%u off=%u flen=%u fc=0x%04x "
-			"frame=%16ph bss=%d\n",
-			why, rx_len, buf, pkt_type, group_vld, raw_chan,
-			chan_num,
-			!!(buf[6] & RX_STATUS_HEADER_OFFSET), off, frame_len,
-			le16_to_cpu(mgmt->frame_control), frame, !!bss);
-		if (bss)
-			cfg80211_put_bss(w->wiphy, bss);
-	} else if (bss) {
+	if (bss)
 		cfg80211_put_bss(w->wiphy, bss);
-	}
 }
 
 #if 0 /* fullmac driver: softmac disabled */
@@ -3613,6 +3764,11 @@ static void wfwdl_handle_event(struct wfwdl *w, const u8 *buf)
 	 * interesting ones here instead of dropping them as "ignore event".
 	 * EVENT_CH_PRIVILEGE starts at buf[28]: bss, token, status, channel...
 	 */
+	/* Quietly drop periodic capability/power-save announcements; they are
+	 * not used yet and would otherwise spam the log as "ignore event". */
+	if (eid == 0x01 /* NIC_CAPABILITY */ ||
+	    eid == 0x07 /* SLEEPY_INFO */)
+		return;
 	if (eid == EVENT_ID_CH_PRIVILEGE && rx_len >= 44) {
 		pr_crit("WFWD: EVENT_CH_PRIV status=%u chan=%u token=%u grant_ms=%u\n",
 			buf[30], buf[31], buf[29],
@@ -3850,7 +4006,6 @@ static irqreturn_t wfwdl_irq_thread(int irq, void *dev_id)
 	wr(w, WPDMA_INT_STA, sta);
 	if (sta & BIT(29))
 		wr(w, MCU2HOST_SW_INT_STA, ERROR_DETECT_MASK);
-	pr_crit_ratelimited("WFWD: WPDMA IRQ sta=0x%08x\n", sta);
 
 	if (!READ_ONCE(w->removing))
 		wfwdl_drain_rx(w);
@@ -4345,6 +4500,15 @@ static int wfwdl_connect(struct wiphy *wiphy, struct net_device *dev,
 	w->conn.resp_ie = NULL;
 	w->conn.ie_len = 0;
 	w->conn.resp_ie_len = 0;
+	w->conn.ht = false;
+	w->conn.ht_cap_info = 0;
+	w->conn.ht_ampdu_param = 0;
+	memset(w->conn.ht_mcs, 0, sizeof(w->conn.ht_mcs));
+	w->conn.ht_ext_cap = 0;
+	w->conn.ht_txbf = 0;
+	w->conn.ht_asel = 0;
+	w->conn.ht_op_info1 = 0;
+	w->conn.ap_capab = 0;
 	if (ie_len) {
 		w->conn.ie = kmemdup(sme->ie, ie_len, GFP_KERNEL);
 		if (!w->conn.ie) {

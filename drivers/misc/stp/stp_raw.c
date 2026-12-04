@@ -20,6 +20,7 @@
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/poll.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/stp.h>
@@ -112,11 +113,23 @@ static ssize_t stp_raw_write(struct file *filp, const char __user *buf,
 	return count;
 }
 
+static __poll_t stp_raw_poll(struct file *filp, poll_table *wait)
+{
+	struct stp_raw *r = filp->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(filp, &r->wq, wait);
+	if (!skb_queue_empty(&r->rxq))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
 static const struct file_operations stp_raw_fops = {
 	.owner		= THIS_MODULE,
 	.open		= stp_raw_open,
 	.read		= stp_raw_read,
 	.write		= stp_raw_write,
+	.poll		= stp_raw_poll,
 	.llseek		= noop_llseek,
 };
 

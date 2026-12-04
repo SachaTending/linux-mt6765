@@ -120,7 +120,8 @@ static void stp_wmt_notify(struct stp_host *host, const void *buf, size_t len)
 }
 
 int stp_wmt_cmd(struct stp_host *host, const void *cmd, size_t cmd_len,
-		u8 expect_opcode, void *resp, size_t *resp_len)
+		u8 expect_opcode, void *resp, size_t *resp_len,
+		unsigned int timeout_ms)
 {
 	unsigned long timeout;
 	int ret;
@@ -143,14 +144,32 @@ int stp_wmt_cmd(struct stp_host *host, const void *cmd, size_t cmd_len,
 		goto out;
 	ret = 0;
 
-	timeout = wait_for_completion_timeout(&stp_wmt_done,
-					      msecs_to_jiffies(10000));
-	if (!timeout) {
-		/* RX thread may deliver the response just after timeout; give it
-		 * a short grace period before declaring failure. */
-		timeout = wait_for_completion_timeout(&stp_wmt_done,
-						      msecs_to_jiffies(500));
-		if (!timeout) {
+	{
+		unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+		unsigned long poll_at = jiffies + msecs_to_jiffies(50);
+		bool done = false;
+
+		while (time_before(jiffies, deadline)) {
+			timeout = wait_for_completion_timeout(&stp_wmt_done,
+							      msecs_to_jiffies(10));
+			if (timeout) {
+				done = true;
+				break;
+			}
+			/* Sparse nudge: once early, then every ~1s; avoid flooding
+			 * FW/STP with dummy frames during an 8s wait. */
+			if (time_after_eq(jiffies, poll_at)) {
+				if (host->ops->poll)
+					host->ops->poll(host);
+				poll_at = jiffies + msecs_to_jiffies(1000);
+			}
+		}
+		if (!done) {
+			pr_err_ratelimited("STP-WMT: cmd opcode=0x%02x len=%zu timed out\n",
+					   cmd_len >= 2 ? ((const u8 *)cmd)[1] : 0xff,
+					   cmd_len);
+			if (host->ops->dump)
+				host->ops->dump(host);
 			ret = -ETIMEDOUT;
 			goto out;
 		}
@@ -182,7 +201,7 @@ int stp_wmt_func_ctrl(struct stp_host *host, u8 drv, u8 on)
 	int ret;
 
 	ret = stp_wmt_cmd(host, cmd, sizeof(cmd), WMT_OPCODE_FUNC_CTRL,
-			  resp, &rlen);
+			  resp, &rlen, 12000);
 	if (ret)
 		return ret;
 	if (rlen < WMT_HDR_LEN + WMT_STS_LEN)

@@ -31,6 +31,7 @@
 #include <linux/stp.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
 #include "stp_wmt.h"
 
@@ -138,8 +139,16 @@ struct stp_btif {
 	u8 txack;
 	bool full_mode;
 	bool open;
+	struct delayed_work rx_poll_work;
+	struct delayed_work hif_work;
 
 	enum stp_rx_state rx_state;
+	u8 rx_b0;
+	u8 rx_b1;
+	u8 rx_seq;
+	u8 rx_ack;
+	bool rx_nak;
+	u8 rx_resync;
 	u8 rx_chan;
 	u16 rx_len;
 	u16 rx_count;
@@ -150,6 +159,8 @@ struct stp_btif {
 	unsigned long rx_frames;
 	unsigned long rx_bytes;
 	unsigned long rx_bad_crc;
+	unsigned long rx_bad_cksum;
+	unsigned long rx_resyncs;
 	unsigned long rx_irqs;
 	unsigned long tx_irqs;
 	u32 last_rx_int;
@@ -158,10 +169,23 @@ struct stp_btif {
 	int wmt_set_ret;
 };
 
-static bool hif_switch = true;
+/*
+ * [RE] Vendor mtk_wcn_soc_sw_init() only calls _wmt_soc_mode_ctrl() at a
+ * specific point of the patch-download/reset sequence; on MT6765
+ * (pda_dl_patch_flag=1) that is *after* patch download and WMT reset.
+ * Sending WMT QUERY_STP/SET_STP early (during BTIF open) gets no answer
+ * on hardware, and mand mode is sufficient for Wi-Fi and BT HCI.  Keep
+ * the switch opt-in instead of blocking boot on two 3 s timeouts.
+ */
+static bool hif_switch;
 module_param(hif_switch, bool, 0644);
 MODULE_PARM_DESC(hif_switch,
-		 "Send WMT query/set to put CONSYS into STP BTIF full mode");
+		 "Send WMT query/set to put CONSYS into STP BTIF full mode (default off)");
+
+static bool assume_full;
+module_param(assume_full, bool, 0644);
+MODULE_PARM_DESC(assume_full,
+		 "Force full-mode parsing even if WMT set was not acknowledged");
 
 static void btif_set(struct device *dev, void __iomem *base, u32 off, u32 bits)
 {
@@ -307,29 +331,27 @@ static int stp_btif_xmit(struct stp_host *host, u8 chan,
 	frame[1] = ((chan & 0x7) << 4) | ((len >> 8) & 0xf);
 	frame[2] = len & 0xff;
 	if (b->full_mode) {
-		frame[0] |= (b->txack << 3) & 0x38;
+		/* Vendor full mode: seq/ack in byte0, header checksum in byte3. */
+		frame[0] |= ((b->txseq & 7) << 3) | (b->txack & 7);
 		frame[3] = (frame[0] + frame[1] + frame[2]) & 0xff;
-	} else {
-		frame[0] |= (b->txseq << 3) & 0x38;
-		frame[3] = 0;
-	}
-	memcpy(frame + STP_HDR_SIZE, buf, len);
-
-	if (b->full_mode) {
 		crc = crc_ccitt(0, buf, len);
 		frame[STP_HDR_SIZE + len] = crc & 0xff;
 		frame[STP_HDR_SIZE + len + 1] = crc >> 8;
 	} else {
+		/* Mandatory mode: no seq/ack/checksum, zero trailer. */
+		frame[3] = 0;
 		frame[STP_HDR_SIZE + len] = 0;
 		frame[STP_HDR_SIZE + len + 1] = 0;
 	}
+	memcpy(frame + STP_HDR_SIZE, buf, len);
 
 	ret = stp_btif_dma_send(b, frame, len + STP_HDR_SIZE + STP_TRAILER_SIZE);
 	if (ret > 0) {
 		b->tx_frames++;
 		dev_info_ratelimited(b->dev,
-			"STP TX frame chan=%u len=%zu head=%*ph\n",
-			chan, len, (int)min_t(size_t, len, 8), buf);
+			"STP TX frame chan=%u len=%zu seq=%u ack=%u mode=%s\n",
+			chan, len, b->txseq, b->txack,
+			b->full_mode ? "full" : "mand");
 		if (b->full_mode)
 			b->txseq = (b->txseq + 1) & 7;
 		ret = len;
@@ -339,16 +361,41 @@ static int stp_btif_xmit(struct stp_host *host, u8 chan,
 	return ret;
 }
 
+static void stp_btif_rx_reset(struct stp_btif *b)
+{
+	b->rx_state = STP_RX_SYNC;
+	b->rx_resync = 0;
+}
+
 static void stp_btif_rx_byte(struct stp_btif *b, u8 c)
 {
+	u8 cksum;
+
 	switch (b->rx_state) {
 	case STP_RX_SYNC:
 		if (c == 0x55)		/* optional delimiter */
 			return;
-		if (c == 0x80)
+		if (c == 0x7f) {
+			b->rx_resync++;
+			if (b->rx_resync >= 4) {
+				b->rx_resyncs++;
+				b->rx_resync = 0;
+				dev_info_ratelimited(b->dev, "STP RX resync\n");
+			}
+			return;
+		}
+		b->rx_resync = 0;
+		/* Vendor full mode: 0x80 | seq<<3 | ack; mand mode may also use 0x80. */
+		if ((c & 0xc0) == 0x80) {
+			b->rx_b0 = c;
+			b->rx_seq = (c >> 3) & 7;
+			b->rx_ack = c & 7;
 			b->rx_state = STP_RX_TYPE;
+		}
 		return;
 	case STP_RX_TYPE:
+		b->rx_b1 = c;
+		b->rx_nak = !!(c & 0x80);
 		b->rx_chan = (c & 0x70) >> 4;
 		b->rx_len = (c & 0x0f) << 8;
 		b->rx_state = STP_RX_LEN;
@@ -358,18 +405,30 @@ static void stp_btif_rx_byte(struct stp_btif *b, u8 c)
 		b->rx_state = STP_RX_CKSUM;
 		return;
 	case STP_RX_CKSUM:
-		if (b->rx_len == 0 || b->rx_len > STP_MAX_PAYLOAD) {
-			/* Header-only ACK, or impossible length: resync. */
-			if (b->rx_len == 0) {
-				dev_info_ratelimited(b->dev,
-					"STP RX ACK chan=%u\n", b->rx_chan);
-				stp_host_rx(&b->host, b->rx_chan, NULL, 0);
-			} else {
-				dev_warn_ratelimited(b->dev,
-					"STP RX bad len=%u chan=%u\n",
-					b->rx_len, b->rx_chan);
-			}
-			b->rx_state = STP_RX_SYNC;
+		cksum = (b->rx_b0 + b->rx_b1 + (u8)b->rx_len) & 0xff;
+		if (b->full_mode && cksum != c) {
+			b->rx_bad_cksum++;
+			dev_warn_ratelimited(b->dev,
+				"STP RX bad cksum got=%02x calc=%02x b0=%02x b1=%02x len=%u\n",
+				c, cksum, b->rx_b0, b->rx_b1, b->rx_len);
+			stp_btif_rx_reset(b);
+			return;
+		}
+		if (b->rx_len == 0) {
+			/* Header-only ACK/NAK packet. */
+			if (b->full_mode)
+				b->txack = b->rx_seq;
+			dev_dbg_ratelimited(b->dev,
+				"STP RX ACK chan=%u seq=%u ack=%u nak=%d\n",
+				b->rx_chan, b->rx_seq, b->rx_ack, b->rx_nak);
+			stp_btif_rx_reset(b);
+			return;
+		}
+		if (b->rx_len > STP_MAX_PAYLOAD) {
+			dev_warn_ratelimited(b->dev,
+				"STP RX bad len=%u chan=%u\n",
+				b->rx_len, b->rx_chan);
+			stp_btif_rx_reset(b);
 			return;
 		}
 		b->rx_count = 0;
@@ -392,20 +451,21 @@ static void stp_btif_rx_byte(struct stp_btif *b, u8 c)
 			if (calc != got) {
 				b->rx_bad_crc++;
 				dev_warn_ratelimited(b->dev,
-					"STP RX CRC fail len=%u got=%04x calc=%04x\n",
-					b->rx_len, got, calc);
-				b->rx_state = STP_RX_SYNC;
+					"STP RX CRC fail len=%u got=%04x calc=%04x seq=%u ack=%u\n",
+					b->rx_len, got, calc, b->rx_seq, b->rx_ack);
+				stp_btif_rx_reset(b);
 				return;
 			}
+			b->txack = b->rx_seq;
 		}
 		b->rx_frames++;
 		b->rx_bytes += b->rx_len;
 		dev_info_ratelimited(b->dev,
-			"STP RX frame chan=%u len=%u head=%*ph\n",
-			b->rx_chan, b->rx_len,
+			"STP RX frame chan=%u len=%u seq=%u ack=%u head=%*ph\n",
+			b->rx_chan, b->rx_len, b->rx_seq, b->rx_ack,
 			(int)min_t(u16, b->rx_len, 8), b->rx_buf);
 		stp_host_rx(&b->host, b->rx_chan, b->rx_buf, b->rx_len);
-		b->rx_state = STP_RX_SYNC;
+		stp_btif_rx_reset(b);
 		return;
 	}
 }
@@ -490,41 +550,88 @@ static int stp_btif_set_full_mode(struct stp_btif *b)
 	int ret;
 
 	if (!hif_switch) {
-		dev_info(b->dev, "STP BTIF: hif_switch=0, assuming full mode\n");
-		b->full_mode = true;
+		dev_info(b->dev, "STP BTIF: hif_switch=0, staying in mand mode\n");
+		b->full_mode = assume_full;
 		return 0;
 	}
 
 	rlen = sizeof(resp);
 	ret = stp_wmt_cmd(&b->host, query, sizeof(query),
-			  WMT_OPCODE_STP_CONF, resp, &rlen);
+			  WMT_OPCODE_STP_CONF, resp, &rlen, 3000);
 	b->wmt_query_ret = ret;
-	if (ret) {
-		dev_warn(b->dev, "WMT query STP options failed: %d\n", ret);
-		return ret;
-	}
-	dev_info(b->dev, "STP BTIF: query = %*ph\n", (int)rlen, resp);
+	if (ret)
+		dev_warn(b->dev, "WMT query STP options failed: %d (continuing to set)\n", ret);
+	else
+		dev_info(b->dev, "STP BTIF: query = %*ph\n", (int)rlen, resp);
 
+	/*
+	 * [USER log] FW never answers HIF query in this state, but the vendor
+	 * set command may still switch the link.  Try it even when query timed
+	 * out, instead of leaving the host in mandatory mode forever.
+	 */
 	rlen = sizeof(resp);
 	ret = stp_wmt_cmd(&b->host, set, sizeof(set),
-			  WMT_OPCODE_STP_CONF, resp, &rlen);
+			  WMT_OPCODE_STP_CONF, resp, &rlen, 3000);
 	b->wmt_set_ret = ret;
-	if (ret) {
-		dev_warn(b->dev, "WMT set STP_BTIF_FULL failed: %d\n", ret);
-		return ret;
-	}
-	dev_info(b->dev, "STP BTIF: set = %*ph\n", (int)rlen, resp);
+	if (ret)
+		dev_warn(b->dev, "WMT set STP_BTIF_FULL failed: %d (staying in mand mode)\n", ret);
+	else
+		dev_info(b->dev, "STP BTIF: set = %*ph\n", (int)rlen, resp);
 
-	/* Vendor waits 10 ms for the chip-side mode switch. */
-	b->full_mode = true;
+	/* [UNVERIFIED] Default: only trust full mode if FW acknowledged set.
+	 * stp_btif.assume_full=1 forces full-mode parsing for experiments. */
+	b->full_mode = (ret == 0) || assume_full;
 	msleep(10);
 	return 0;
+}
+
+static void stp_btif_hif_work(struct work_struct *work)
+{
+	struct stp_btif *b = container_of(to_delayed_work(work),
+					  struct stp_btif, hif_work);
+	int ret;
+
+	if (!READ_ONCE(b->open))
+		return;
+
+	ret = stp_btif_set_full_mode(b);
+	if (ret)
+		dev_warn(b->dev, "continuing with full_mode=%d\n", b->full_mode);
+}
+
+static void stp_btif_rx_poll(struct work_struct *work)
+{
+	struct stp_btif *b = container_of(to_delayed_work(work),
+					  struct stp_btif, rx_poll_work);
+
+	if (!READ_ONCE(b->open))
+		return;
+
+	/*
+	 * Safety net for missed edge-triggered RX DMA IRQs / sleeping firmware:
+	 * pulse WAK and nudge TX doorbell so CONSYS can DMA pending responses
+	 * into the host vFIFO, then drain anything that arrived.
+	 */
+	stp_btif_wak(b);
+	{
+		u32 wpt = readl(b->tx.base + DMA_VFF_WPT);
+
+		writel(DMA_EN_BIT, b->tx.base + DMA_EN);
+		writel(wpt, b->tx.base + DMA_VFF_WPT);
+	}
+	if (readl(b->rx.base + DMA_VFF_VALID_SIZE) ||
+	    (readl(b->rx.base + DMA_INT_FLAG) & (RX_DMA_INT_DONE | RX_DMA_INT_THRE))) {
+		writel(RX_DMA_INT_DONE | RX_DMA_INT_THRE,
+		       b->rx.base + DMA_INT_FLAG);
+		stp_btif_rx_drain(b);
+	}
+
+	schedule_delayed_work(&b->rx_poll_work, msecs_to_jiffies(10));
 }
 
 static int stp_btif_open(struct stp_host *host)
 {
 	struct stp_btif *b = host->priv;
-	int ret;
 
 	if (b->open)
 		return 0;
@@ -561,13 +668,16 @@ static int stp_btif_open(struct stp_host *host)
 		stp_btif_rx_drain(b);
 	}
 
-	/* Non-fatal: even if the query/set fails, consumer-side framing may
-	 * already be in full mode after consys-init's patch download. */
-	ret = stp_btif_set_full_mode(b);
-	if (ret)
-		dev_warn(b->dev, "continuing with full_mode=%d\n", b->full_mode);
+	schedule_delayed_work(&b->rx_poll_work, msecs_to_jiffies(10));
 
-	dev_info(b->dev, "STP BTIF host open (full_mode=%d)\n", b->full_mode);
+	/*
+	 * Run HIF switch async: WMT commands can take ~1s to get a response
+	 * (FW wake/poll). Blocking open/probe hangs boot for the timeout.
+	 */
+	schedule_delayed_work(&b->hif_work, msecs_to_jiffies(100));
+
+	dev_info(b->dev, "STP BTIF host open (full_mode=%d, hif async)\n",
+		 b->full_mode);
 	return 0;
 }
 
@@ -579,6 +689,8 @@ static void stp_btif_close(struct stp_host *host)
 		return;
 
 	b->open = false;
+	cancel_delayed_work_sync(&b->hif_work);
+	cancel_delayed_work_sync(&b->rx_poll_work);
 	btif_clear(b->dev, b->btif, BTIF_DMA_EN, BTIF_DMA_TX | BTIF_DMA_RX);
 	writel(0, b->tx.base + DMA_EN);
 	writel(0, b->rx.base + DMA_EN);
@@ -589,10 +701,57 @@ static void stp_btif_close(struct stp_host *host)
 		clk_disable_unprepare(b->clk_btif);
 }
 
+static void stp_btif_poll(struct stp_host *host)
+{
+	struct stp_btif *b = host->priv;
+	static const u8 ack6[6] = { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+	if (!READ_ONCE(b->open))
+		return;
+
+	stp_btif_wak(b);
+	/* Sparse real STP TX nudge (caller paces this ~1s). */
+	if (mutex_trylock(&b->tx_lock)) {
+		stp_btif_dma_send(b, ack6, sizeof(ack6));
+		mutex_unlock(&b->tx_lock);
+	}
+	if (readl(b->rx.base + DMA_VFF_VALID_SIZE) ||
+	    (readl(b->rx.base + DMA_INT_FLAG) & (RX_DMA_INT_DONE | RX_DMA_INT_THRE))) {
+		writel(RX_DMA_INT_DONE | RX_DMA_INT_THRE,
+		       b->rx.base + DMA_INT_FLAG);
+		stp_btif_rx_drain(b);
+	}
+}
+
+static void stp_btif_dump(struct stp_host *host)
+{
+	struct stp_btif *b = host->priv;
+
+	dev_err(b->dev,
+		"STP BTIF dump: open=%d full=%d txseq=%u txack=%u rx_state=%d "
+		"tx_frames=%lu rx_frames=%lu rx_bytes=%lu crc_fail=%lu "
+		"cksum_fail=%lu resyncs=%lu rx_irqs=%lu tx_irqs=%lu "
+		"last_rx_int=0x%x last_tx_int=0x%x "
+		"tx_wpt=0x%x rx_wpt=0x%x rx_rpt=0x%x rx_valid=%u "
+		"rx_int_flag=0x%x btif_lsr=0x%x\n",
+		b->open, b->full_mode, b->txseq, b->txack, b->rx_state,
+		b->tx_frames, b->rx_frames, b->rx_bytes, b->rx_bad_crc,
+		b->rx_bad_cksum, b->rx_resyncs, b->rx_irqs, b->tx_irqs,
+		b->last_rx_int, b->last_tx_int,
+		readl(b->tx.base + DMA_VFF_WPT),
+		readl(b->rx.base + DMA_VFF_WPT),
+		readl(b->rx.base + DMA_VFF_RPT),
+		readl(b->rx.base + DMA_VFF_VALID_SIZE),
+		readl(b->rx.base + DMA_INT_FLAG),
+		readl(b->btif + BTIF_LSR));
+}
+
 static const struct stp_host_ops stp_btif_host_ops = {
 	.open	= stp_btif_open,
 	.close	= stp_btif_close,
 	.xmit	= stp_btif_xmit,
+	.poll	= stp_btif_poll,
+	.dump	= stp_btif_dump,
 };
 
 static ssize_t state_show(struct device *dev, struct device_attribute *attr,
@@ -619,7 +778,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 
 	return sysfs_emit(buf,
 		"open=%d full=%d txseq=%u txack=%u rx_state=%d\n"
-		"frames tx=%lu rx=%lu bytes=%lu crc_fail=%lu\n"
+		"frames tx=%lu rx=%lu bytes=%lu crc_fail=%lu cksum_fail=%lu resyncs=%lu\n"
 		"irqs rx=%lu tx=%lu last_rx_int=0x%x last_tx_int=0x%x\n"
 		"wmt query=%d set=%d\n"
 		"tx_dma wpt=0x%x rpt=0x%x ier=0x%x flag=0x%x\n"
@@ -627,6 +786,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 		"btif ier=0x%x lsr=0x%x iir=0x%x\n",
 		b->open, b->full_mode, b->txseq, b->txack, b->rx_state,
 		b->tx_frames, b->rx_frames, b->rx_bytes, b->rx_bad_crc,
+		b->rx_bad_cksum, b->rx_resyncs,
 		b->rx_irqs, b->tx_irqs, b->last_rx_int, b->last_tx_int,
 		b->wmt_query_ret, b->wmt_set_ret,
 		tx_wpt, tx_rpt, tx_ier, tx_flag,
@@ -650,6 +810,8 @@ static int stp_btif_probe(struct platform_device *pdev)
 	b->host.priv = b;
 	platform_set_drvdata(pdev, b);
 	mutex_init(&b->tx_lock);
+	INIT_DELAYED_WORK(&b->rx_poll_work, stp_btif_rx_poll);
+	INIT_DELAYED_WORK(&b->hif_work, stp_btif_hif_work);
 	b->wmt_query_ret = -ENODATA;
 	b->wmt_set_ret = -ENODATA;
 
@@ -729,6 +891,8 @@ static void stp_btif_remove(struct platform_device *pdev)
 {
 	struct stp_btif *b = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&b->hif_work);
+	cancel_delayed_work_sync(&b->rx_poll_work);
 	stp_host_unregister(&b->host);
 	device_remove_file(&pdev->dev, &dev_attr_state);
 	dma_free_coherent(&pdev->dev, BTIF_VFIFO_SIZE, b->rx.virt, b->rx.phys);

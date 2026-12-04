@@ -849,7 +849,10 @@ static void fill_rxd(struct fwdl_rxd *d, dma_addr_t pa, u32 len)
 {
 	d->sdptr0 = lower_32_bits(pa);
 	d->w1 = ((len & 0x3fff) << 16) | BIT(30);
-	d->sdptr1 = 0;
+	/* Vendor kal_pdma.c stores DMA bits 32..35 in SDPtr1 for RX too.
+	 * Leaving this zero breaks buffers allocated above 4 GiB.
+	 */
+	d->sdptr1 = upper_32_bits(pa) & 0xf;
 	d->rxinfo = 0;
 	d->w1 &= ~BIT(31);
 }
@@ -1387,7 +1390,8 @@ static int wfwdl_tx_mgmt_cmd(struct wfwdl *w, const u8 *frame, u32 len,
 static int wfwdl_tx_data_frame(struct wfwdl *w, const u8 *frame, u32 len,
 			       bool mgmt, bool protect, u16 *sn_out)
 {
-	u32 idx, next, val, frame_dma, pa;
+	u32 idx, next, val;
+	dma_addr_t frame_dma;
 	u8 *txd;
 	u16 sn;
 	int i;
@@ -1424,10 +1428,13 @@ static int wfwdl_tx_data_frame(struct wfwdl *w, const u8 *frame, u32 len,
 
 	put_le16(txd + TX_MAC_TXD_SZ, WFWD_MSDU_ID | WFWD_MSDU_ID_VLD);
 	put_le32(txd + TX_MAC_TXD_SZ + 8, lower_32_bits(frame_dma));
-	pa = lower_32_bits(frame_dma);
+	/* Vendor fillTxDescAppendByHostV2() keeps the full 64-bit address:
+	 * addr2 carries DMA bits 32..34.  Using lower_32_bits() here makes
+	 * firmware read from the wrong (low) address on >4 GiB buffers.
+	 */
 	put_le16(txd + TX_MAC_TXD_SZ + 12,
 		 (len & WFWD_TXD_LEN_MASK_V2) |
-		 (((pa >> WFWD_TXD_ADDR2_SHIFT) & 0x7) << 12) |
+		 (((frame_dma >> WFWD_TXD_ADDR2_SHIFT) & 0x7) << 12) |
 		 WFWD_TXD_LEN_ML_V2);
 	/* mac80211 TX status completion matches this sequence in TX_DONE. */
 	sn = atomic_inc_return(&w->mgmt_sn) & WFWD_TX_SN_MASK;
