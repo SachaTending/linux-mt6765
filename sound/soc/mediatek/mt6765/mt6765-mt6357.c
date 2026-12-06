@@ -265,6 +265,7 @@ static int mt6765_mt6357_dev_probe(struct platform_device *pdev)
 	snd_soc_card_set_drvdata(card, priv);
 
 	ret = devm_snd_soc_register_card(dev, card);
+	pr_crit("snd_soc_register ret=%d\n", ret);
 	if (ret)
 		dev_err_probe(dev, ret, "failed to register card\n");
 

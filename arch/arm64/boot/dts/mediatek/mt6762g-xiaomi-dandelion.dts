@@ -439,6 +439,25 @@
 		};
 	};
 
+	dummy_amp:  dummy_amp {
+		compatible = "simple-audio-amplifier";
+		sound-name-prefix = "DummyAmp";
+    		#sound-dai-cells = <0>;
+	};
+
+	sound {
+		compatible = "mediatek,mt6765-mt6357-sound";
+		model = "xiaomi-blossom";
+		mediatek,platform = <&afe>;
+		/*mediatek,speaker-amplifier = <&rt5509_speaker_amp>;*/ // TODO
+		// mediatek,speaker-amplifier = <&dummy_amp>;
+		pinctrl-names = "aud_mosi_off", "aud_mosi_on",
+				"aud_miso_off", "aud_miso_on";
+		pinctrl-0 = <&aud_mosi_off_pins>;
+		pinctrl-1 = <&aud_mosi_on_pins>;
+		pinctrl-2 = <&aud_miso_off_pins>;
+		pinctrl-3 = <&aud_miso_on_pins>;
+	};
 
 	reserved-memory {
 		#address-cells = <2>;
@@ -989,6 +1008,50 @@
 		usb-vbus-pins {
 			pinmux = <PINMUX_GPIO42__FUNC_USB_DRVVBUS>;
 			output-high;
+		};
+	};
+
+	aud_mosi_on_pins: aud-mosi-on-pins {
+		pins-aud {
+			pinmux = <PINMUX_GPIO136__FUNC_AUD_CLK_MOSI>,
+				 <PINMUX_GPIO137__FUNC_AUD_SYNC_MOSI>,
+				 <PINMUX_GPIO138__FUNC_AUD_DAT_MOSI0>,
+				 <PINMUX_GPIO139__FUNC_AUD_DAT_MOSI1>;
+		};
+	};
+
+	aud_mosi_off_pins: aud-mosi-off-pins {
+		pins-clk {
+			pinmux = <PINMUX_GPIO136__FUNC_GPIO136>;
+		};
+
+		pins-dat {
+			pinmux = <PINMUX_GPIO138__FUNC_GPIO138>,
+				 <PINMUX_GPIO139__FUNC_GPIO139>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
+	aud_miso_on_pins: aud-miso-on-pins {
+		pins-aud {
+			pinmux = <PINMUX_GPIO140__FUNC_AUD_CLK_MISO>,
+				 <PINMUX_GPIO141__FUNC_AUD_SYNC_MISO>,
+				 <PINMUX_GPIO142__FUNC_AUD_DAT_MISO0>,
+				 <PINMUX_GPIO143__FUNC_AUD_DAT_MISO1>;
+		};
+	};
+
+	aud_miso_off_pins: aud-miso-off-pins {
+		pins-clk {
+			pinmux = <PINMUX_GPIO140__FUNC_GPIO140>;
+		};
+
+		pins-dat {
+			pinmux = <PINMUX_GPIO142__FUNC_GPIO142>,
+				 <PINMUX_GPIO143__FUNC_GPIO143>;
+			input-enable;
+			bias-disable;
 		};
 	};
 };
