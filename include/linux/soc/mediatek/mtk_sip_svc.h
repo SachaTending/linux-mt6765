@@ -31,4 +31,7 @@
 /* MT6765 I2C shared-register access */
 #define MTK_SIP_I2C_CONTROL		MTK_SIP_SMC_CMD(0x2a0)
 
+#define MTK_SIP_KERNEL_CCCI_CONTROL   MTK_SIP_SMC_CMD(0x505)
+
+
 #endif

@@ -7,8 +7,13 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/delay.h>
+#include <linux/interrupt.h>
+#include <linux/iopoll.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -54,6 +59,30 @@
 
 #define RDMA_MEM_GMC				0x40402020
 
+#define RDMA_SOFT_RESET				BIT(4)
+#define RDMA_RESET_STATE				GENMASK(10, 8)
+#define RDMA_RESET_IDLE				BIT(8)
+#define DISP_RDMA_MEM_GMC_SETTING_1		0x0034
+#define DISP_RDMA_MEM_GMC_SETTING_2		0x003c
+#define RDMA_GMC_VDE				BIT(31)
+#define DISP_RDMA_BG_CON_0			0x00a0
+#define DISP_RDMA_BG_CON_1			0x00a4
+#define DISP_RDMA_THRESHOLD_FOR_SODI		0x00a8
+#define DISP_RDMA_THRESHOLD_FOR_DVFS		0x00ac
+#define DISP_RDMA_SRAM_SEL			0x00b0
+#define DISP_RDMA_DRAM_CON			0x00c0
+#define DISP_RDMA_DVFS_SETTING_PRE		0x00d0
+#define DISP_RDMA_DVFS_SETTING_ULTRA		0x00d4
+#define DISP_RDMA_LEAVE_DRS_SETTING		0x00d8
+#define DISP_RDMA_ENTER_DRS_SETTING		0x00dc
+#define DISP_RDMA_MEM_GMC_SETTING_3		0x00e8
+#define MT6765_RDMA_FIFO_WORDS			384
+#define DISP_RDMA_IN_P_CNT			0x00f0
+#define DISP_RDMA_IN_LINE_CNT			0x00f4
+#define DISP_RDMA_OUT_P_CNT			0x00f8
+#define DISP_RDMA_OUT_LINE_CNT			0x00fc
+#define RDMA_ERROR_INT				(RDMA_EOF_ABNORMAL_INT | RDMA_FIFO_UNDERFLOW_INT)
+
 static const u32 mt8173_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
@@ -72,6 +101,7 @@ struct mtk_disp_rdma_data {
 	unsigned int fifo_size;
 	const u32 *formats;
 	size_t num_formats;
+	bool mt6765;
 };
 
 /*
@@ -79,6 +109,7 @@ struct mtk_disp_rdma_data {
  * @data: local driver data
  */
 struct mtk_disp_rdma {
+	struct device			*dev;
 	struct clk			*clk;
 	void __iomem			*regs;
 	struct cmdq_client_reg		cmdq_reg;
@@ -86,11 +117,56 @@ struct mtk_disp_rdma {
 	void				(*vblank_cb)(void *data);
 	void				*vblank_cb_data;
 	u32				fifo_size;
+	unsigned long			clock_rate;
+	unsigned int			width, height, vrefresh, bpc;
+	bool				config_valid;
+	int				irq;
+	u32				underflow_count, abnormal_count;
 };
+
+struct mt6765_rdma_fifo {
+	u32 pre_ultra, ultra, request, sodi, dvfs, dvfs_pre, dvfs_ultra, urgent;
+};
+
+static irqreturn_t mt6765_rdma_irq(struct mtk_disp_rdma *rdma)
+{
+	u32 status = readl(rdma->regs + DISP_REG_RDMA_INT_STATUS);
+	u32 enabled;
+
+	if (!status)
+		return IRQ_NONE;
+
+	enabled = readl(rdma->regs + DISP_REG_RDMA_INT_ENABLE);
+	/* Write zero to clear: preserve different events arriving after the read. */
+	writel(~status, rdma->regs + DISP_REG_RDMA_INT_STATUS);
+
+	if (status & RDMA_EOF_ABNORMAL_INT) {
+		rdma->abnormal_count++;
+		dev_err_ratelimited(rdma->dev, "RDMA abnormal EOF: count=%u status=%#x\n",
+				    rdma->abnormal_count, status);
+	}
+	if (status & RDMA_FIFO_UNDERFLOW_INT) {
+		rdma->underflow_count++;
+		dev_err_ratelimited(rdma->dev,
+				    "RDMA underflow: count=%u status=%#x in=%u,%u out=%u,%u\n",
+				    rdma->underflow_count, status,
+				    readl(rdma->regs + DISP_RDMA_IN_P_CNT),
+				    readl(rdma->regs + DISP_RDMA_IN_LINE_CNT),
+				    readl(rdma->regs + DISP_RDMA_OUT_P_CNT),
+				    readl(rdma->regs + DISP_RDMA_OUT_LINE_CNT));
+	}
+	if ((status & enabled & RDMA_FRAME_END_INT) && rdma->vblank_cb)
+		rdma->vblank_cb(rdma->vblank_cb_data);
+
+	return IRQ_HANDLED;
+}
 
 static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
 {
 	struct mtk_disp_rdma *priv = dev_id;
+
+	if (priv->data->mt6765)
+		return mt6765_rdma_irq(priv);
 
 	/* Clear frame completion interrupt */
 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
@@ -133,6 +209,11 @@ void mtk_rdma_unregister_vblank_cb(struct device *dev)
 
 void mtk_rdma_enable_vblank(struct device *dev)
 {
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+
+	if (rdma->data->mt6765)
+		writel(~(u32)RDMA_FRAME_END_INT, rdma->regs + DISP_REG_RDMA_INT_STATUS);
+
 	rdma_update_bits(dev, DISP_REG_RDMA_INT_ENABLE, RDMA_FRAME_END_INT,
 			 RDMA_FRAME_END_INT);
 }
@@ -156,29 +237,222 @@ size_t mtk_rdma_get_num_formats(struct device *dev)
 	return rdma->data->num_formats;
 }
 
+static int mt6765_rdma_reset(struct device *dev)
+{
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+	u32 value;
+	int ret;
+
+	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_SOFT_RESET, RDMA_SOFT_RESET);
+	ret = readl_poll_timeout(rdma->regs + DISP_REG_RDMA_GLOBAL_CON, value,
+				(value & RDMA_RESET_STATE) != RDMA_RESET_IDLE, 10, 100000);
+	/* Always release reset, including a timeout while entering reset. */
+	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_SOFT_RESET, 0);
+	if (ret)
+		return ret;
+	return readl_poll_timeout(rdma->regs + DISP_REG_RDMA_GLOBAL_CON, value,
+				 (value & RDMA_RESET_STATE) == RDMA_RESET_IDLE, 10, 100000);
+}
+
 int mtk_rdma_clk_enable(struct device *dev)
 {
 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+	int ret;
 
-	return clk_prepare_enable(rdma->clk);
+	ret = clk_prepare_enable(rdma->clk);
+	if (ret || !rdma->data->mt6765)
+		return ret;
+
+	/* Configuration can run in IRQ context; sample the rate while sleepable. */
+	rdma->clock_rate = clk_get_rate(rdma->clk);
+	rdma->config_valid = false;
+	if (!rdma->clock_rate || rdma->clock_rate > U32_MAX) {
+		ret = -EINVAL;
+		goto disable_clock;
+	}
+
+	/* Quiesce LK's engine before changing its input and FIFO ownership. */
+	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN, 0);
+	writel(0, rdma->regs + DISP_REG_RDMA_INT_ENABLE);
+	writel(0, rdma->regs + DISP_REG_RDMA_INT_STATUS);
+	ret = mt6765_rdma_reset(dev);
+	if (!ret) {
+		enable_irq(rdma->irq);
+		return 0;
+	}
+
+disable_clock:
+	dev_err(dev, "RDMA clock/reset failed: %d\n", ret);
+	rdma->clock_rate = 0;
+	clk_disable_unprepare(rdma->clk);
+	return ret;
 }
 
 void mtk_rdma_clk_disable(struct device *dev)
 {
 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
 
+	if (rdma->data->mt6765) {
+		int ret;
+
+		rdma->config_valid = false;
+		rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN, 0);
+		writel(0, rdma->regs + DISP_REG_RDMA_INT_ENABLE);
+		/* Drain a running handler before its registers become inaccessible. */
+		disable_irq(rdma->irq);
+		writel(0, rdma->regs + DISP_REG_RDMA_INT_STATUS);
+		/*
+		 * Returning lets CRTC teardown release DMA buffers. Keep the clock
+		 * and wait for reset completion, even after a persistent failure.
+		 */
+		while ((ret = mt6765_rdma_reset(dev))) {
+			dev_err_ratelimited(dev, "RDMA teardown reset failed: %d\n", ret);
+			msleep(20);
+		}
+	}
 	clk_disable_unprepare(rdma->clk);
+	rdma->config_valid = false;
+	rdma->clock_rate = 0;
 }
 
 void mtk_rdma_start(struct device *dev)
 {
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+
+	if (rdma->data->mt6765 && !rdma->config_valid)
+		return;
+
+	if (rdma->data->mt6765)
+		rdma_update_bits(dev, DISP_REG_RDMA_INT_ENABLE, RDMA_ERROR_INT, RDMA_ERROR_INT);
+
 	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN,
 			 RDMA_ENGINE_EN);
 }
 
 void mtk_rdma_stop(struct device *dev)
 {
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+
 	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN, 0);
+	if (rdma->data->mt6765) {
+		writel(0, rdma->regs + DISP_REG_RDMA_INT_ENABLE);
+		writel(0, rdma->regs + DISP_REG_RDMA_INT_STATUS);
+		rdma->config_valid = false;
+	}
+}
+
+static int mt6765_rdma_calc_fifo(struct mtk_disp_rdma *rdma,
+				unsigned int width, unsigned int height,
+				unsigned int vrefresh, unsigned int bpc, bool memory,
+				struct mt6765_rdma_fifo *fifo)
+{
+	u64 bandwidth, consume, fill;
+	u32 pre_low, pre_high, ultra_low, sodi_high;
+	s64 remaining;
+
+	if (!width || width > GENMASK(12, 0) || !height || height > GENMASK(19, 0) ||
+	    !vrefresh || bpc < 6 || bpc > 10 || !rdma->clock_rate)
+		return -EINVAL;
+	if (check_mul_overflow((u64)width * height, (u64)vrefresh * (bpc * 3 / 8),
+			       &bandwidth))
+		return -ERANGE;
+
+	/* Stock rounding, in 16-byte words/us, including its 25% margin. */
+	consume = DIV_ROUND_UP_ULL(div_u64(div_u64(bandwidth, 1000) * 5, 6400), 10);
+	fill = DIV_ROUND_UP_ULL((u64)rdma->clock_rate * (memory ? 960 : 180), 1000000000);
+	/* Bound request/DVFS thresholds before subtracting the FIFO depth. */
+	if (consume >= fill || consume * 9 >= MT6765_RDMA_FIFO_WORDS)
+		return -ERANGE;
+
+	pre_low = consume * 6;
+	pre_high = consume * 7;
+	ultra_low = consume * 4;
+	remaining = MT6765_RDMA_FIFO_WORDS - (s64)(fill - consume) * 5;
+	sodi_high = max_t(s64, pre_high, remaining);
+	fifo->pre_ultra = RDMA_GMC_VDE | pre_low | (pre_high << 16);
+	fifo->ultra = RDMA_GMC_VDE | ultra_low | (pre_low << 16);
+	fifo->request = min_t(u32, MT6765_RDMA_FIFO_WORDS - pre_low, 255);
+	fifo->sodi = consume * 9 | (sodi_high << 16);
+	fifo->dvfs = pre_low | (pre_low << 16);
+	fifo->dvfs_pre = consume * 8 | ((consume * 9) << 16);
+	fifo->dvfs_ultra = consume * 6 | ((consume * 8) << 16);
+	fifo->urgent = consume * 3 | (DIV_ROUND_UP_ULL(consume * 35, 10) << 16);
+	return 0;
+}
+
+static void mt6765_rdma_write_fifo(struct mtk_disp_rdma *rdma,
+				  const struct mt6765_rdma_fifo *fifo,
+				  struct cmdq_pkt *cmdq_pkt)
+{
+	mtk_ddp_write(cmdq_pkt, fifo->pre_ultra, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_MEM_GMC_SETTING_0);
+	mtk_ddp_write(cmdq_pkt, fifo->ultra, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_MEM_GMC_SETTING_1);
+	mtk_ddp_write(cmdq_pkt, fifo->request, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_MEM_GMC_SETTING_2);
+	/* Video mode drains immediately; no RSZ/WROT SRAM is borrowed. */
+	mtk_ddp_write(cmdq_pkt, RDMA_FIFO_UNDERFLOW_EN | (MT6765_RDMA_FIFO_WORDS << 16),
+		      &rdma->cmdq_reg, rdma->regs, DISP_REG_RDMA_FIFO_CON);
+	mtk_ddp_write(cmdq_pkt, fifo->sodi, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_THRESHOLD_FOR_SODI);
+	mtk_ddp_write(cmdq_pkt, fifo->dvfs, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_THRESHOLD_FOR_DVFS);
+	mtk_ddp_write(cmdq_pkt, BIT(16), &rdma->cmdq_reg, rdma->regs, DISP_RDMA_DRAM_CON);
+	mtk_ddp_write(cmdq_pkt, fifo->dvfs_pre, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_DVFS_SETTING_PRE);
+	mtk_ddp_write(cmdq_pkt, fifo->dvfs_ultra, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_DVFS_SETTING_ULTRA);
+	mtk_ddp_write(cmdq_pkt, fifo->urgent, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_LEAVE_DRS_SETTING);
+	mtk_ddp_write(cmdq_pkt, fifo->urgent, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_ENTER_DRS_SETTING);
+	mtk_ddp_write(cmdq_pkt, fifo->urgent, &rdma->cmdq_reg, rdma->regs,
+		      DISP_RDMA_MEM_GMC_SETTING_3);
+	mtk_ddp_write(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs, DISP_RDMA_SRAM_SEL);
+}
+
+static void mt6765_rdma_config(struct device *dev, unsigned int width,
+			       unsigned int height, unsigned int vrefresh,
+			       unsigned int bpc, struct cmdq_pkt *cmdq_pkt)
+{
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+	struct mt6765_rdma_fifo fifo;
+	int ret;
+
+	/* The CRTC's later pending-mode callback passes bpc = 0. */
+	if (!bpc)
+		bpc = rdma->bpc ? rdma->bpc : 8;
+	rdma->config_valid = false;
+	ret = mt6765_rdma_calc_fifo(rdma, width, height, vrefresh, bpc, false, &fifo);
+	if (ret) {
+		dev_err_ratelimited(dev, "RDMA mode %ux%u@%u, %u bpc, %lu Hz: %d\n",
+				    width, height, vrefresh, bpc, rdma->clock_rate, ret);
+		if (rdma->clock_rate)
+			mtk_ddp_write_mask(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
+					   DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN);
+		return;
+	}
+
+	/* Establish direct-link RGB input instead of inheriting LK's memory mode. */
+	mtk_ddp_write_mask(cmdq_pkt, width, &rdma->cmdq_reg, rdma->regs,
+			   DISP_REG_RDMA_SIZE_CON_0,
+			   GENMASK(12, 0) | RDMA_MATRIX_ENABLE | RDMA_MATRIX_INT_MTX_SEL);
+	mtk_ddp_write_mask(cmdq_pkt, height, &rdma->cmdq_reg, rdma->regs,
+			   DISP_REG_RDMA_SIZE_CON_1, GENMASK(19, 0));
+	mtk_ddp_write_mask(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
+			   DISP_REG_RDMA_GLOBAL_CON, RDMA_MODE_MEMORY);
+	mtk_ddp_write_mask(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
+			   DISP_RDMA_MEM_CON, GENMASK(8, 4));
+	mtk_ddp_write(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs, DISP_RDMA_MEM_START_ADDR);
+	mtk_ddp_write(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs, DISP_RDMA_MEM_SRC_PITCH);
+	mtk_ddp_write(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs, DISP_RDMA_BG_CON_0);
+	mtk_ddp_write(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs, DISP_RDMA_BG_CON_1);
+	mt6765_rdma_write_fifo(rdma, &fifo, cmdq_pkt);
+	rdma->width = width;
+	rdma->height = height;
+	rdma->vrefresh = vrefresh;
+	rdma->bpc = bpc;
+	rdma->config_valid = true;
 }
 
 void mtk_rdma_config(struct device *dev, unsigned int width,
@@ -189,6 +463,11 @@ void mtk_rdma_config(struct device *dev, unsigned int width,
 	unsigned int reg;
 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
 	u32 rdma_fifo_size;
+
+	if (rdma->data->mt6765) {
+		mt6765_rdma_config(dev, width, height, vrefresh, bpc, cmdq_pkt);
+		return;
+	}
 
 	mtk_ddp_write_mask(cmdq_pkt, width, &rdma->cmdq_reg, rdma->regs,
 			   DISP_REG_RDMA_SIZE_CON_0, 0xfff);
@@ -265,6 +544,15 @@ void mtk_rdma_layer_config(struct device *dev, unsigned int idx,
 	unsigned int pitch = pending->pitch & 0xffff;
 	unsigned int fmt = pending->format;
 	unsigned int con;
+	struct mt6765_rdma_fifo fifo;
+
+	if (rdma->data->mt6765 &&
+	    (!rdma->config_valid ||
+	     mt6765_rdma_calc_fifo(rdma, rdma->width, rdma->height, rdma->vrefresh,
+				  rdma->bpc, true, &fifo))) {
+		dev_err_ratelimited(dev, "RDMA memory input is not configured\n");
+		return;
+	}
 
 	con = rdma_fmt_convert(rdma, fmt);
 	mtk_ddp_write_relaxed(cmdq_pkt, con, &rdma->cmdq_reg, rdma->regs, DISP_RDMA_MEM_CON);
@@ -285,8 +573,11 @@ void mtk_rdma_layer_config(struct device *dev, unsigned int idx,
 			      DISP_RDMA_MEM_START_ADDR);
 	mtk_ddp_write_relaxed(cmdq_pkt, pitch, &rdma->cmdq_reg, rdma->regs,
 			      DISP_RDMA_MEM_SRC_PITCH);
-	mtk_ddp_write(cmdq_pkt, RDMA_MEM_GMC, &rdma->cmdq_reg, rdma->regs,
-		      DISP_RDMA_MEM_GMC_SETTING_0);
+	if (rdma->data->mt6765)
+		mt6765_rdma_write_fifo(rdma, &fifo, cmdq_pkt);
+	else
+		mtk_ddp_write(cmdq_pkt, RDMA_MEM_GMC, &rdma->cmdq_reg, rdma->regs,
+			      DISP_RDMA_MEM_GMC_SETTING_0);
 	mtk_ddp_write_mask(cmdq_pkt, RDMA_MODE_MEMORY, &rdma->cmdq_reg, rdma->regs,
 			   DISP_REG_RDMA_GLOBAL_CON, RDMA_MODE_MEMORY);
 
@@ -313,6 +604,7 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_disp_rdma *priv;
+	unsigned long irq_flags = IRQF_TRIGGER_NONE;
 	int irq;
 	int ret;
 
@@ -323,6 +615,8 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
+	priv->dev = dev;
+	priv->irq = irq;
 
 	priv->clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(priv->clk))
@@ -345,16 +639,23 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 	if (ret && (ret != -EINVAL))
 		return dev_err_probe(dev, ret, "Failed to get rdma fifo size\n");
 
-	/* Disable and clear pending interrupts */
-	writel(0x0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
-	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
+	priv->data = of_device_get_match_data(dev);
+	if (priv->data->mt6765 && priv->fifo_size)
+		return dev_err_probe(dev, -EINVAL, "MT6765 uses its unshared RDMA0 FIFO\n");
+
+	if (priv->data->mt6765) {
+		/* The display domain/clock may be off until the CRTC enables us. */
+		irq_flags |= IRQF_NO_AUTOEN;
+	} else {
+		/* Disable and clear pending interrupts */
+		writel(0x0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
+		writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
+	}
 
 	ret = devm_request_irq(dev, irq, mtk_disp_rdma_irq_handler,
-			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
+			       irq_flags, dev_name(dev), priv);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
-
-	priv->data = of_device_get_match_data(dev);
 
 	platform_set_drvdata(pdev, priv);
 
@@ -388,6 +689,13 @@ static const struct mtk_disp_rdma_data mt8173_rdma_driver_data = {
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
 
+static const struct mtk_disp_rdma_data mt6765_rdma_driver_data = {
+	.fifo_size = 6 * SZ_1K,
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+	.mt6765 = true,
+};
+
 static const struct mtk_disp_rdma_data mt8183_rdma_driver_data = {
 	.fifo_size = 5 * SZ_1K,
 	.formats = mt8173_formats,
@@ -401,6 +709,8 @@ static const struct mtk_disp_rdma_data mt8195_rdma_driver_data = {
 };
 
 static const struct of_device_id mtk_disp_rdma_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6765-disp-rdma",
+	  .data = &mt6765_rdma_driver_data },
 	{ .compatible = "mediatek,mt2701-disp-rdma",
 	  .data = &mt2701_rdma_driver_data},
 	{ .compatible = "mediatek,mt8173-disp-rdma",

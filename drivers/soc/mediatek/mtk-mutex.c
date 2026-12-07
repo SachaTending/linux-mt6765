@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/reset.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -295,17 +296,6 @@
 #define MT2701_MUTEX_MOD_DISP_RDMA0		10
 #define MT2701_MUTEX_MOD_DISP_RDMA1		12
 
-#define MT6765_MUTEX_MOD_DISP_AAL		13
-#define MT6765_MUTEX_MOD_DISP_CCORR		12
-#define MT6765_MUTEX_MOD_DISP_COLOR		11
-#define MT6765_MUTEX_MOD_DISP_DITHER		15
-#define MT6765_MUTEX_MOD_DISP_GAMMA		14
-#define MT6765_MUTEX_MOD_DISP_OVL0		7
-#define MT6765_MUTEX_MOD_DISP_OVL0_2L		8
-#define MT6765_MUTEX_MOD_DISP_PWM		19
-#define MT6765_MUTEX_MOD_DISP_RDMA0		9
-#define MT6765_MUTEX_MOD_DISP_WDMA0		10
-
 #define MT2712_MUTEX_SOF_SINGLE_MODE		0
 #define MT2712_MUTEX_SOF_DSI0			1
 #define MT2712_MUTEX_SOF_DSI1			2
@@ -367,11 +357,13 @@ struct mtk_mutex_data {
 	const u16 mutex_mod1_reg;
 	const u16 mutex_sof_reg;
 	const bool no_clk;
+	const bool has_dsi0_mod;
 };
 
 struct mtk_mutex_ctx {
 	struct device			*dev;
 	struct clk			*clk;
+	struct reset_control		*reset;
 	void __iomem			*regs;
 	struct mtk_mutex		mutex[MTK_MUTEX_MAX_HANDLES];
 	const struct mtk_mutex_data	*data;
@@ -409,16 +401,17 @@ static const u8 mt2712_mutex_mod[DDP_COMPONENT_ID_MAX] = {
 };
 
 static const u8 mt6765_mutex_mod[DDP_COMPONENT_ID_MAX] = {
-	[DDP_COMPONENT_AAL0] = MT6765_MUTEX_MOD_DISP_AAL,
-	[DDP_COMPONENT_CCORR] = MT6765_MUTEX_MOD_DISP_CCORR,
-	[DDP_COMPONENT_COLOR0] = MT6765_MUTEX_MOD_DISP_COLOR,
-	[DDP_COMPONENT_DITHER0] = MT6765_MUTEX_MOD_DISP_DITHER,
-	[DDP_COMPONENT_GAMMA] = MT6765_MUTEX_MOD_DISP_GAMMA,
-	[DDP_COMPONENT_OVL0] = MT6765_MUTEX_MOD_DISP_OVL0,
-	[DDP_COMPONENT_OVL_2L0] = MT6765_MUTEX_MOD_DISP_OVL0_2L,
-	[DDP_COMPONENT_PWM0] = MT6765_MUTEX_MOD_DISP_PWM,
-	[DDP_COMPONENT_RDMA0] = MT6765_MUTEX_MOD_DISP_RDMA0,
-	[DDP_COMPONENT_WDMA0] = MT6765_MUTEX_MOD_DISP_WDMA0,
+	[DDP_COMPONENT_AAL0] = 13,
+	[DDP_COMPONENT_CCORR] = 12,
+	[DDP_COMPONENT_COLOR0] = 11,
+	[DDP_COMPONENT_DITHER0] = 15,
+	[DDP_COMPONENT_DSI0] = 16,
+	[DDP_COMPONENT_GAMMA] = 14,
+	[DDP_COMPONENT_OVL0] = 7,
+	[DDP_COMPONENT_OVL_2L0] = 8,
+	[DDP_COMPONENT_PWM0] = 19,
+	[DDP_COMPONENT_RDMA0] = 9,
+	[DDP_COMPONENT_WDMA0] = 10,
 };
 
 static const u8 mt8167_mutex_mod[DDP_COMPONENT_ID_MAX] = {
@@ -776,6 +769,7 @@ static const struct mtk_mutex_data mt6765_mutex_driver_data = {
 	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
 	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
 	.no_clk = true,
+	.has_dsi0_mod = true,
 };
 
 static const struct mtk_mutex_data mt6795_mutex_driver_data = {
@@ -919,19 +913,35 @@ void mtk_mutex_unprepare(struct mtk_mutex *mutex)
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_unprepare);
 
+static void mtk_mutex_update_mod(struct mtk_mutex_ctx *mtx, unsigned int mutex_id,
+				 enum mtk_ddp_comp_id id, bool enable)
+{
+	unsigned int mod_id = mtx->data->mutex_mod[id];
+	unsigned int offset = DISP_REG_MUTEX_MOD(mtx, mod_id, mutex_id);
+	unsigned int reg = readl_relaxed(mtx->regs + offset);
+
+	if (enable)
+		reg |= BIT(mod_id % 32);
+	else
+		reg &= ~BIT(mod_id % 32);
+
+	writel_relaxed(reg, mtx->regs + offset);
+}
+
 void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 			enum mtk_ddp_comp_id id)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
-	unsigned int reg;
-	unsigned int sof_id, mod_id;
-	unsigned int offset;
+	unsigned int sof_id;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
 	switch (id) {
 	case DDP_COMPONENT_DSI0:
+		/* MT6765 needs DSI0 in MOD as well as the frame trigger. */
+		if (mtx->data->has_dsi0_mod)
+			mtk_mutex_update_mod(mtx, mutex->id, id, true);
 		sof_id = MUTEX_SOF_DSI0;
 		break;
 	case DDP_COMPONENT_DSI1:
@@ -956,11 +966,7 @@ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 		sof_id = MUTEX_SOF_DP_INTF1;
 		break;
 	default:
-		offset = DISP_REG_MUTEX_MOD(mtx, mtx->data->mutex_mod[id], mutex->id);
-		mod_id = mtx->data->mutex_mod[id] % 32;
-		reg = readl_relaxed(mtx->regs + offset);
-		reg |= BIT(mod_id);
-		writel_relaxed(reg, mtx->regs + offset);
+		mtk_mutex_update_mod(mtx, mutex->id, id, true);
 		return;
 	}
 
@@ -975,14 +981,14 @@ void mtk_mutex_remove_comp(struct mtk_mutex *mutex,
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
-	unsigned int reg;
-	unsigned int mod_id;
-	unsigned int offset;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
 	switch (id) {
 	case DDP_COMPONENT_DSI0:
+		if (mtx->data->has_dsi0_mod)
+			mtk_mutex_update_mod(mtx, mutex->id, id, false);
+		fallthrough;
 	case DDP_COMPONENT_DSI1:
 	case DDP_COMPONENT_DSI2:
 	case DDP_COMPONENT_DSI3:
@@ -996,11 +1002,7 @@ void mtk_mutex_remove_comp(struct mtk_mutex *mutex,
 						  mutex->id));
 		break;
 	default:
-		offset = DISP_REG_MUTEX_MOD(mtx, mtx->data->mutex_mod[id], mutex->id);
-		mod_id = mtx->data->mutex_mod[id] % 32;
-		reg = readl_relaxed(mtx->regs + offset);
-		reg &= ~BIT(mod_id);
-		writel_relaxed(reg, mtx->regs + offset);
+		mtk_mutex_update_mod(mtx, mutex->id, id, false);
 		break;
 	}
 }
@@ -1022,6 +1024,7 @@ int mtk_mutex_enable_by_cmdq(struct mtk_mutex *mutex, void *pkt)
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 	struct cmdq_pkt *cmdq_pkt = (struct cmdq_pkt *)pkt;
+	dma_addr_t en_addr = mtx->addr + DISP_REG_MUTEX_EN(mutex->id);
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
@@ -1030,8 +1033,8 @@ int mtk_mutex_enable_by_cmdq(struct mtk_mutex *mutex, void *pkt)
 		return -ENODEV;
 	}
 
-	cmdq_pkt_write(cmdq_pkt, mtx->cmdq_reg.subsys,
-		       mtx->addr + DISP_REG_MUTEX_EN(mutex->id), 1);
+	mtx->cmdq_reg.pkt_write(cmdq_pkt, mtx->cmdq_reg.subsys, en_addr, en_addr, 1);
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_enable_by_cmdq);
@@ -1046,6 +1049,18 @@ void mtk_mutex_disable(struct mtk_mutex *mutex)
 	writel(0, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_disable);
+
+/* Puts the whole mutex block through its hardware reset, where it has one */
+int mtk_mutex_reset(struct mtk_mutex *mutex)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+
+	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+
+	return reset_control_reset(mtx->reset);
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_reset);
 
 void mtk_mutex_acquire(struct mtk_mutex *mutex)
 {
@@ -1143,6 +1158,10 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 		if (IS_ERR(mtx->clk))
 			return dev_err_probe(dev, PTR_ERR(mtx->clk), "Failed to get clock\n");
 	}
+
+	mtx->reset = devm_reset_control_get_optional_exclusive(dev, NULL);
+	if (IS_ERR(mtx->reset))
+		return dev_err_probe(dev, PTR_ERR(mtx->reset), "Failed to get reset\n");
 
 	mtx->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &regs);
 	if (IS_ERR(mtx->regs)) {

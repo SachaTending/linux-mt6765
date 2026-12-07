@@ -5937,15 +5937,15 @@ static const struct panel_desc_dsi osd101t2045_53ts = {
 };
 
 static const struct drm_display_mode nokia_roo_mode = {
-	.clock = 74250,
+	.clock = 77000,          /* Поднимаем частоту шины, чтобы выйти на ~60Hz */
 	.hdisplay = 720,
-	.hsync_start = 720 + 30,
-	.hsync_end = 720 + 30 + 30,
-	.htotal = 720 + 30 + 30 + 30,
+	.hsync_start = 720 + 40, /* hfp */
+	.hsync_end = 720 + 40 + 16, /* hsw (кратно 4/8) */
+	.htotal = 720 + 40 + 16 + 24, /* hbp -> Итого htotal = 800 (идеально кратно 16 и 32) */
 	.vdisplay = 1440,
-	.vsync_start = 1440 + 6,
-	.vsync_end = 1440 + 6 + 2,
-	.vtotal = 1440 + 6 + 2 + 255,
+	.vsync_start = 1440 + 12, /* vfp */
+	.vsync_end = 1440 + 12 + 4,  /* vsw */
+	.vtotal = 1440 + 12 + 4 + 144, /* vbp -> Итого vtotal = 1600 */
 	.flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
 };
 

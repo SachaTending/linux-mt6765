@@ -431,7 +431,7 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 	/* CMDQ is optional */
 	ret = cmdq_dev_get_client_reg(dev, &mmsys->cmdq_base, 0);
 	if (ret)
-		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
+		dev_info(dev, "No mediatek,gce-client-reg!\n");
 
 	platform_set_drvdata(pdev, mmsys);
 
@@ -447,6 +447,7 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 	drm = platform_device_register_data(&pdev->dev, "mediatek-drm",
 					    PLATFORM_DEVID_AUTO, NULL, 0);
 	if (IS_ERR(drm)) {
+		dev_info(dev, "Failed to register drm device, err=%d\n", PTR_ERR(drm));
 		platform_device_unregister(clks);
 		return PTR_ERR(drm);
 	}

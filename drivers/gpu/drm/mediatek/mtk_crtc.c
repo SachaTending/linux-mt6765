@@ -4,10 +4,12 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/mailbox_controller.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
@@ -55,6 +57,11 @@ struct mtk_crtc {
 	struct cmdq_pkt			cmdq_handle;
 	u32				cmdq_event;
 	u32				cmdq_vblank_cnt;
+	bool				cmdq_pending;
+	int				cmdq_status;
+	struct drm_pending_vblank_event	*cmdq_page_flip;
+	/* The page flip of a completed packet, left for the vblank interrupt. */
+	struct drm_pending_vblank_event	*cmdq_vblank_flip;
 	wait_queue_head_t		cb_blocking_queue;
 #endif
 
@@ -62,7 +69,6 @@ struct mtk_crtc {
 	struct device			*dma_dev;
 	struct mtk_mutex		*mutex;
 	unsigned int			ddp_comp_nr;
-	struct mtk_ddp_comp		**ddp_comp;
 	unsigned int			num_conn_routes;
 	const struct mtk_drm_route	*conn_routes;
 
@@ -71,6 +77,8 @@ struct mtk_crtc {
 	bool				config_updating;
 	/* lock for config_updating to cmd buffer */
 	spinlock_t			config_lock;
+
+	struct mtk_ddp_comp		*ddp_comp[];
 };
 
 struct mtk_crtc_state {
@@ -97,14 +105,38 @@ static void mtk_crtc_finish_page_flip(struct mtk_crtc *mtk_crtc)
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	unsigned long flags;
 
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (mtk_crtc->event) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
 		drm_crtc_vblank_put(crtc);
 		mtk_crtc->event = NULL;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+/* With the event lock held */
+static void mtk_crtc_send_cmdq_vblank_flip(struct mtk_crtc *mtk_crtc)
+{
+	struct drm_crtc *crtc = &mtk_crtc->base;
+
+	if (mtk_crtc->cmdq_vblank_flip) {
+		drm_crtc_send_vblank_event(crtc, mtk_crtc->cmdq_vblank_flip);
+		drm_crtc_vblank_put(crtc);
+		mtk_crtc->cmdq_vblank_flip = NULL;
 	}
 }
+
+static void mtk_crtc_finish_cmdq_vblank_flip(struct mtk_crtc *mtk_crtc)
+{
+	struct drm_crtc *crtc = &mtk_crtc->base;
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	mtk_crtc_send_cmdq_vblank_flip(mtk_crtc);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+#endif
 
 static void mtk_drm_finish_page_flip(struct mtk_crtc *mtk_crtc)
 {
@@ -113,8 +145,10 @@ static void mtk_drm_finish_page_flip(struct mtk_crtc *mtk_crtc)
 	drm_crtc_handle_vblank(&mtk_crtc->base);
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
-	if (mtk_crtc->cmdq_client.chan)
+	if (mtk_crtc->cmdq_client.chan) {
+		mtk_crtc_finish_cmdq_vblank_flip(mtk_crtc);
 		return;
+	}
 #endif
 
 	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
@@ -130,14 +164,15 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
 
-	mtk_mutex_put(mtk_crtc->mutex);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	if (mtk_crtc->cmdq_client.chan) {
+		cmdq_mbox_stop(mtk_crtc->cmdq_client.chan);
 		cmdq_pkt_destroy(&mtk_crtc->cmdq_client, &mtk_crtc->cmdq_handle);
 		mbox_free_channel(mtk_crtc->cmdq_client.chan);
 		mtk_crtc->cmdq_client.chan = NULL;
 	}
 #endif
+	mtk_mutex_put(mtk_crtc->mutex);
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp;
@@ -153,10 +188,10 @@ static void mtk_crtc_reset(struct drm_crtc *crtc)
 {
 	struct mtk_crtc_state *state;
 
-	if (crtc->state)
+	if (crtc->state) {
 		__drm_atomic_helper_crtc_destroy_state(crtc->state);
-
-	kfree(to_mtk_crtc_state(crtc->state));
+		kfree(to_mtk_crtc_state(crtc->state));
+	}
 	crtc->state = NULL;
 
 	state = kzalloc_obj(*state);
@@ -275,67 +310,103 @@ struct mtk_ddp_comp *mtk_ddp_comp_for_plane(struct drm_crtc *crtc,
 }
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+/*
+ * The frame-end interrupt that counts a vblank and the completion of a packet
+ * that waited for the same frame end arrive together, in either order. Tell
+ * whether the vblank of the frame end just past has been counted.
+ */
+static bool mtk_crtc_frame_end_counted(struct drm_crtc *crtc)
+{
+	int framedur_ns = drm_crtc_vblank_crtc(crtc)->framedur_ns;
+	ktime_t counted;
+
+	drm_crtc_vblank_count_and_time(crtc, &counted);
+
+	return !framedur_ns ||
+	       ktime_to_ns(ktime_sub(ktime_get(), counted)) < framedur_ns / 2;
+}
+
 static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
 {
 	struct cmdq_cb_data *data = mssg;
 	struct cmdq_client *cmdq_cl = container_of(cl, struct cmdq_client, client);
 	struct mtk_crtc *mtk_crtc = container_of(cmdq_cl, struct mtk_crtc, cmdq_client);
-	struct mtk_crtc_state *state;
-	unsigned int i;
+	struct drm_crtc *crtc = &mtk_crtc->base;
 	unsigned long flags;
 
-	/* release GCE HW usage and start autosuspend */
+	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+	if (WARN_ON(!mtk_crtc->cmdq_pending || data->pkt != &mtk_crtc->cmdq_handle)) {
+		spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
+		return;
+	}
+
+	/* This event belongs to the submitted packet, not the current atomic state. */
+	if (mtk_crtc->cmdq_page_flip) {
+		spin_lock(&crtc->dev->event_lock);
+		/* Events go out in the order of their commits. */
+		mtk_crtc_send_cmdq_vblank_flip(mtk_crtc);
+		if (data->sta < 0 || mtk_crtc_frame_end_counted(crtc)) {
+			drm_crtc_send_vblank_event(crtc, mtk_crtc->cmdq_page_flip);
+			drm_crtc_vblank_put(crtc);
+		} else {
+			/*
+			 * The packet ran at a frame end whose interrupt has not
+			 * been handled yet: sent now, the event would carry the
+			 * frame before's count and timestamp, a refresh period
+			 * early. That interrupt sends it.
+			 */
+			mtk_crtc->cmdq_vblank_flip = mtk_crtc->cmdq_page_flip;
+		}
+		mtk_crtc->cmdq_page_flip = NULL;
+		spin_unlock(&crtc->dev->event_lock);
+	}
+	mtk_crtc->cmdq_status = data->sta;
+	mtk_crtc->cmdq_vblank_cnt = 0;
+	WRITE_ONCE(mtk_crtc->cmdq_pending, false);
 	pm_runtime_mark_last_busy(cmdq_cl->chan->mbox->dev);
 	pm_runtime_put_autosuspend(cmdq_cl->chan->mbox->dev);
-
-	if (data->sta < 0)
-		return;
-
-	state = to_mtk_crtc_state(mtk_crtc->base.state);
-
-	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
-	if (mtk_crtc->config_updating)
-		goto ddp_cmdq_cb_out;
-
-	state->pending_config = false;
-
-	if (mtk_crtc->pending_planes) {
-		for (i = 0; i < mtk_crtc->layer_nr; i++) {
-			struct drm_plane *plane = &mtk_crtc->planes[i];
-			struct mtk_plane_state *plane_state;
-
-			plane_state = to_mtk_plane_state(plane->state);
-
-			plane_state->pending.config = false;
-		}
-		mtk_crtc->pending_planes = false;
-	}
-
-	if (mtk_crtc->pending_async_planes) {
-		for (i = 0; i < mtk_crtc->layer_nr; i++) {
-			struct drm_plane *plane = &mtk_crtc->planes[i];
-			struct mtk_plane_state *plane_state;
-
-			plane_state = to_mtk_plane_state(plane->state);
-
-			plane_state->pending.async_config = false;
-		}
-		mtk_crtc->pending_async_planes = false;
-	}
-
-ddp_cmdq_cb_out:
-
-	if (mtk_crtc->pending_needs_vblank) {
-		mtk_crtc_finish_page_flip(mtk_crtc);
-		mtk_crtc->pending_needs_vblank = false;
-	}
-
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
-
-	mtk_crtc->cmdq_vblank_cnt = 0;
 	wake_up(&mtk_crtc->cb_blocking_queue);
 }
+
+static void mtk_crtc_cmdq_clear_pending(struct mtk_crtc *mtk_crtc)
+{
+	unsigned int i;
+
+	to_mtk_crtc_state(mtk_crtc->base.state)->pending_config = false;
+	for (i = 0; i < mtk_crtc->layer_nr; i++) {
+		struct mtk_plane_state *state = to_mtk_plane_state(mtk_crtc->planes[i].state);
+
+		state->pending.config = false;
+		state->pending.async_config = false;
+	}
+	mtk_crtc->pending_planes = false;
+	mtk_crtc->pending_async_planes = false;
+}
+
 #endif
+
+static int mtk_crtc_ddp_hw_reset(struct mtk_crtc *mtk_crtc)
+{
+	bool any = false;
+	int i, ret = 0;
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		ret = reset_control_assert(mtk_crtc->ddp_comp[i]->reset);
+		if (ret)
+			goto deassert;
+		any |= !!mtk_crtc->ddp_comp[i]->reset;
+	}
+	if (any)
+		usleep_range(1000, 1100);
+deassert:
+	while (--i >= 0)
+		reset_control_deassert(mtk_crtc->ddp_comp[i]->reset);
+	if (ret)
+		return ret;
+
+	return mtk_mutex_reset(mtk_crtc->mutex);
+}
 
 static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 {
@@ -388,6 +459,18 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
+	/*
+	 * Start the engines from their power-on state, as the boot firmware
+	 * does. Restarted warm, with only their own soft resets, MT6765's
+	 * composed stream came up two pixels right, the last columns wrapped
+	 * round, on about half the starts.
+	 */
+	ret = mtk_crtc_ddp_hw_reset(mtk_crtc);
+	if (ret < 0) {
+		drm_err(dev, "Failed to reset the display path: %d\n", ret);
+		goto err_clk_disable;
+	}
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
 					  mtk_crtc->ddp_comp[i + 1]->id))
@@ -431,6 +514,8 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 
 	return 0;
 
+err_clk_disable:
+	mtk_crtc_ddp_clk_disable(mtk_crtc);
 err_mutex_unprepare:
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 err_pm_runtime_put:
@@ -441,8 +526,6 @@ err_pm_runtime_put:
 static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 {
 	struct drm_device *drm = mtk_crtc->base.dev;
-	struct drm_crtc *crtc = &mtk_crtc->base;
-	unsigned long flags;
 	int i;
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
@@ -472,13 +555,6 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 
 	pm_runtime_put(drm->dev);
-
-	if (crtc->state->event && !crtc->state->active) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	}
 }
 
 static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
@@ -558,6 +634,8 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 {
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	struct cmdq_pkt *cmdq_handle = &mtk_crtc->cmdq_handle;
+	struct mbox_chan *chan = mtk_crtc->cmdq_client.chan;
+	int ret;
 #endif
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
@@ -566,7 +644,23 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 	unsigned long flags;
 
 	mutex_lock(&mtk_crtc->hw_lock);
+	if (!mtk_crtc->enabled)
+		goto out_unlock;
 
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	if (chan) {
+		cmdq_mbox_stop(chan);
+		if (mtk_crtc->cmdq_status < 0) {
+			to_mtk_crtc_state(crtc->state)->pending_config = true;
+			for (i = 0; i < mtk_crtc->layer_nr; i++) {
+				struct drm_plane *plane = &mtk_crtc->planes[i];
+
+				to_mtk_plane_state(plane->state)->pending.config = true;
+			}
+			mtk_crtc->pending_planes = true;
+		}
+	}
+#endif
 	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
 	mtk_crtc->config_updating = true;
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
@@ -600,45 +694,66 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 		mtk_mutex_release(mtk_crtc->mutex);
 	}
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
-	if (mtk_crtc->cmdq_client.chan) {
-		mbox_flush(mtk_crtc->cmdq_client.chan, 2000);
+	if (chan) {
+		dma_sync_single_for_cpu(chan->mbox->dev, cmdq_handle->pa_base,
+					cmdq_handle->buf_size, DMA_TO_DEVICE);
 		cmdq_handle->cmd_buf_size = 0;
 		cmdq_pkt_clear_event(cmdq_handle, mtk_crtc->cmdq_event);
 		cmdq_pkt_wfe(cmdq_handle, mtk_crtc->cmdq_event, false);
 		mtk_crtc_ddp_config(crtc, cmdq_handle);
-		cmdq_pkt_eoc(cmdq_handle);
-		dma_sync_single_for_device(mtk_crtc->cmdq_client.chan->mbox->dev,
-					   cmdq_handle->pa_base,
-					   cmdq_handle->cmd_buf_size,
-					   DMA_TO_DEVICE);
-		/*
-		 * CMDQ command should execute in next 3 vblank.
-		 * One vblank interrupt before send message (occasionally)
-		 * and one vblank interrupt after cmdq done,
-		 * so it's timeout after 3 vblank interrupt.
-		 * If it fail to execute in next 3 vblank, timeout happen.
-		 */
-		mtk_crtc->cmdq_vblank_cnt = 3;
+		ret = cmdq_pkt_eoc(cmdq_handle);
+		if (ret || cmdq_handle->cmd_buf_size > cmdq_handle->buf_size) {
+			ret = -ENOSPC;
+			goto cmdq_failed;
+		}
+		dma_sync_single_for_device(chan->mbox->dev, cmdq_handle->pa_base,
+					   cmdq_handle->cmd_buf_size, DMA_TO_DEVICE);
+		ret = pm_runtime_resume_and_get(chan->mbox->dev);
+		if (ret < 0)
+			goto cmdq_failed;
 
 		spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+		mtk_crtc->cmdq_status = 0;
+		mtk_crtc->cmdq_vblank_cnt = 3;
+		WRITE_ONCE(mtk_crtc->cmdq_pending, true);
+		if (needs_vblank) {
+			mtk_crtc->cmdq_page_flip = mtk_crtc->event;
+			mtk_crtc->event = NULL;
+		}
+		mtk_crtc->pending_needs_vblank = false;
 		mtk_crtc->config_updating = false;
 		spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 
-		if (pm_runtime_resume_and_get(mtk_crtc->cmdq_client.chan->mbox->dev) < 0)
-			goto update_config_out;
+		ret = cmdq_mbox_send(chan, cmdq_handle);
+		if (ret) {
+			struct cmdq_cb_data data = { .sta = ret, .pkt = cmdq_handle };
 
-		mbox_send_message(mtk_crtc->cmdq_client.chan, cmdq_handle);
-		mbox_client_txdone(mtk_crtc->cmdq_client.chan, 0);
-		goto update_config_out;
+			/* Rejected submissions have no controller callback or retained buffer. */
+			ddp_cmdq_cb(&mtk_crtc->cmdq_client.client, &data);
+			drm_err(crtc->dev, "GCE submission failed: %d\n", ret);
+		} else {
+			spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+			if (!mtk_crtc->cmdq_status)
+				mtk_crtc_cmdq_clear_pending(mtk_crtc);
+			spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
+		}
+		goto out_unlock;
+
+cmdq_failed:
+		drm_err(crtc->dev, "GCE packet preparation failed: %d\n", ret);
+		spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+		mtk_crtc->cmdq_status = ret;
+		mtk_crtc_finish_page_flip(mtk_crtc);
+		mtk_crtc->pending_needs_vblank = false;
+		spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 	}
+
 #endif
 	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
 	mtk_crtc->config_updating = false;
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 
-#if IS_REACHABLE(CONFIG_MTK_CMDQ)
-update_config_out:
-#endif
+out_unlock:
 	mutex_unlock(&mtk_crtc->hw_lock);
 }
 
@@ -650,11 +765,22 @@ static void mtk_crtc_ddp_irq(void *data)
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	struct drm_device *dev = mtk_crtc->base.dev;
+	unsigned long flags;
+#endif
+
+	if (!READ_ONCE(mtk_crtc->enabled))
+		return;
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	if (!priv->data->shadow_register && !mtk_crtc->cmdq_client.chan)
 		mtk_crtc_ddp_config(crtc, NULL);
-	else if (mtk_crtc->cmdq_vblank_cnt > 0 && --mtk_crtc->cmdq_vblank_cnt == 0)
-		drm_err(dev, "mtk_crtc %d CMDQ execute command timeout!\n",
-			drm_crtc_index(&mtk_crtc->base));
+	else {
+		spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+		if (mtk_crtc->cmdq_vblank_cnt > 0 && --mtk_crtc->cmdq_vblank_cnt == 0)
+			drm_err(dev, "mtk_crtc %d CMDQ execute command timeout!\n",
+				drm_crtc_index(&mtk_crtc->base));
+		spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
+	}
 #else
 	if (!priv->data->shadow_register)
 		mtk_crtc_ddp_config(crtc, NULL);
@@ -667,6 +793,9 @@ static int mtk_crtc_enable_vblank(struct drm_crtc *crtc)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 
+	if (!READ_ONCE(mtk_crtc->enabled))
+		return -EINVAL;
+
 	mtk_ddp_comp_enable_vblank(comp);
 
 	return 0;
@@ -677,7 +806,8 @@ static void mtk_crtc_disable_vblank(struct drm_crtc *crtc)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 
-	mtk_ddp_comp_disable_vblank(comp);
+	if (READ_ONCE(mtk_crtc->enabled))
+		mtk_ddp_comp_disable_vblank(comp);
 }
 
 static void mtk_crtc_update_output(struct drm_crtc *crtc,
@@ -757,8 +887,25 @@ void mtk_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane)
 
 	/* wait for planes to be disabled by CMDQ */
 	wait_event_timeout(mtk_crtc->cb_blocking_queue,
-			   mtk_crtc->cmdq_vblank_cnt == 0,
+			   !READ_ONCE(mtk_crtc->cmdq_pending),
 			   msecs_to_jiffies(500));
+	mutex_lock(&mtk_crtc->hw_lock);
+	cmdq_mbox_stop(mtk_crtc->cmdq_client.chan);
+	if (mtk_crtc->enabled && mtk_crtc->cmdq_status < 0) {
+		/* A cancelled disable must still stop scanout before framebuffer cleanup. */
+		for (i = 0; i < mtk_crtc->layer_nr; i++) {
+			struct drm_plane *mtk_plane = &mtk_crtc->planes[i];
+
+			if (mtk_plane->index == plane->index)
+				to_mtk_plane_state(mtk_plane->state)->pending.config = true;
+		}
+		mtk_crtc->pending_planes = true;
+		mtk_mutex_acquire(mtk_crtc->mutex);
+		mtk_crtc_ddp_config(crtc, NULL);
+		mtk_mutex_release(mtk_crtc->mutex);
+		drm_crtc_wait_one_vblank(crtc);
+	}
+	mutex_unlock(&mtk_crtc->hw_lock);
 #endif
 }
 
@@ -797,8 +944,8 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 	}
 
+	WRITE_ONCE(mtk_crtc->enabled, true);
 	drm_crtc_vblank_on(crtc);
-	mtk_crtc->enabled = true;
 }
 
 static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -807,11 +954,12 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 	struct drm_device *dev = mtk_crtc->base.dev;
+	unsigned long flags;
 	int i;
 
 	drm_dbg_driver(dev, "%s %d\n", __func__, crtc->base.id);
 	if (!mtk_crtc->enabled)
-		return;
+		goto complete_events;
 
 	/* Set all pending plane state to disabled */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
@@ -829,8 +977,13 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	/* Wait for planes to be disabled by cmdq */
 	if (mtk_crtc->cmdq_client.chan)
 		wait_event_timeout(mtk_crtc->cb_blocking_queue,
-				   mtk_crtc->cmdq_vblank_cnt == 0,
+				   !READ_ONCE(mtk_crtc->cmdq_pending),
 				   msecs_to_jiffies(500));
+#endif
+	mutex_lock(&mtk_crtc->hw_lock);
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	if (mtk_crtc->cmdq_client.chan)
+		cmdq_mbox_stop(mtk_crtc->cmdq_client.chan);
 #endif
 	/* Wait for planes to be disabled */
 	drm_crtc_wait_one_vblank(crtc);
@@ -839,7 +992,25 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
 
-	mtk_crtc->enabled = false;
+	WRITE_ONCE(mtk_crtc->enabled, false);
+	mutex_unlock(&mtk_crtc->hw_lock);
+
+complete_events:
+	/* Private events are not on the core's vblank event list. */
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	mtk_crtc_finish_cmdq_vblank_flip(mtk_crtc);
+#endif
+	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+	mtk_crtc_finish_page_flip(mtk_crtc);
+	mtk_crtc->pending_needs_vblank = false;
+	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
+
+	if (crtc->state->event && !crtc->state->active) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	}
 }
 
 static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
@@ -847,24 +1018,30 @@ static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
-	struct mtk_crtc_state *mtk_crtc_state = to_mtk_crtc_state(crtc_state);
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct drm_device *dev = mtk_crtc->base.dev;
 	unsigned long flags;
 
-	if (mtk_crtc->event && mtk_crtc_state->base.event)
+	if (!crtc_state->event)
+		return;
+
+	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+	if (mtk_crtc->event) {
 		drm_err(dev, "new event while there is still a pending event\n");
-
-	if (mtk_crtc_state->base.event) {
-		mtk_crtc_state->base.event->pipe = drm_crtc_index(crtc);
-		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
-
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		mtk_crtc->event = mtk_crtc_state->base.event;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-
-		mtk_crtc_state->base.event = NULL;
+		mtk_crtc_finish_page_flip(mtk_crtc);
 	}
+	/* Do not carry the old commit's pending-vblank flag into the new one. */
+	mtk_crtc->pending_needs_vblank = false;
+
+	spin_lock(&crtc->dev->event_lock);
+	crtc_state->event->pipe = drm_crtc_index(crtc);
+	if (!mtk_crtc->enabled || drm_crtc_vblank_get(crtc))
+		drm_crtc_send_vblank_event(crtc, crtc_state->event);
+	else
+		mtk_crtc->event = crtc_state->event;
+	crtc_state->event = NULL;
+	spin_unlock(&crtc->dev->event_lock);
+	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 }
 
 static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -872,6 +1049,9 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
+
+	if (!mtk_crtc->enabled)
+		return;
 
 	if (crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
@@ -1048,18 +1228,14 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		}
 	}
 
-	mtk_crtc = devm_kzalloc(dev, sizeof(*mtk_crtc), GFP_KERNEL);
+	mtk_crtc = devm_kzalloc(dev,
+				struct_size(mtk_crtc, ddp_comp, path_len + (conn_routes ? 1 : 0)),
+				GFP_KERNEL);
 	if (!mtk_crtc)
 		return -ENOMEM;
 
-	mtk_crtc->mmsys_dev = priv->mmsys_dev;
 	mtk_crtc->ddp_comp_nr = path_len;
-	mtk_crtc->ddp_comp = devm_kcalloc(dev,
-					  mtk_crtc->ddp_comp_nr + (conn_routes ? 1 : 0),
-					  sizeof(*mtk_crtc->ddp_comp),
-					  GFP_KERNEL);
-	if (!mtk_crtc->ddp_comp)
-		return -ENOMEM;
+	mtk_crtc->mmsys_dev = priv->mmsys_dev;
 
 	mtk_crtc->mutex = mtk_mutex_get(priv->mutex_dev);
 	if (IS_ERR(mtk_crtc->mutex)) {

@@ -31,23 +31,24 @@
 	};
 
 	chosen {
-		bootargs = "earlycon=mtk8250,0x11002000 console=ttyS0,921600n1 console=tty0 console=ttyGS0 root=/dev/mmcblk0p41 rootwait rootdelay=2 clk_ignore_unused regulator_ignore_unused pd_ignore_unused PMOS_NOSPLASH pstore.update_ms=1000 loglevel=9 fbcon=map:0";
+		bootargs = "earlycon=mtk8250,0x11002000 video=DSI-1 console=ttyS0,921600n1 console=tty0 console=ttyGS0 root=/dev/mmcblk0p41 rootwait rootdelay=2 clk_ignore_unused regulator_ignore_unused pd_ignore_unused PMOS_NOSPLASH pstore.update_ms=1000 loglevel=9 fbcon=map:0";
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 		stdout-path = "serial0:921600n8";
 		/*linux,initrd-start = <0x51100000>;
 		linux,initrd-end = <0x517ffd98>;*/
-		framebuffer0: framebuffer@7ec50000 {
-			compatible = "simple-framebuffer";
-			memory-region = <&framebuffer_reserved>;
-			/*power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;*/
-			width = <736>;
-			height = <1600>;
-			stride = <((720 + 16) * 4)>;
-			format = "a8r8g8b8";
-			status = "okay";
-		};
+
+		//framebuffer0: framebuffer@7ec50000 {
+		//	compatible = "simple-framebuffer";
+		//	memory-region = <&framebuffer_reserved>;
+		//	/*power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;*/
+		//	width = <736>;
+		//	height = <1600>;
+		//	stride = <((720 + 16) * 4)>;
+		//	format = "a8r8g8b8";
+		//	status = "disabled";
+		//};
 	};
 
 	memory@40000000 {
@@ -488,10 +489,10 @@
 			reg = <0x00 0x47c80000 0x00 0x10000>;
 		};
 
-		framebuffer_reserved: framebuffer@7ec50000 {
-			reg = <0x00 0x7ec50000 0x00 0xfb0000>;
-			no-map;
-		};
+		//framebuffer_reserved: framebuffer@7ec50000 {
+		//	reg = <0x00 0x7ec50000 0x00 0xfb0000>;
+		//	no-map;
+		//};
 
 		minirdump: memory@47d70000 {
 			reg = <0x00 0x47d70000 0x00 0x10000>;
@@ -565,15 +566,6 @@
 		regulator-max-microvolt = <1800000>;
 	};
 
-	panel {
-		compatible = "nokia,roo";
-		/*backlight = <&mt6370_backlight>;*/
-		port {
-			panel_in: endpoint {
-				remote-endpoint = <&dsi_out>;
-			};
-		};
-	};
 };
 
 &dvfsrc {
@@ -589,6 +581,18 @@
 	port {
 		dsi_out: endpoint {
 			remote-endpoint = <&panel_in>;
+		};
+	};
+
+	panel@0 {
+		compatible = "nokia,roo";
+		reg = <0>;
+		/*backlight = <&mt6370_backlight>;*/
+		status = "okay";
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi_out>;
+			};
 		};
 	};
 };
@@ -1057,22 +1061,22 @@
 };
 
 &usb2 {
-  status = "okay";
+	status = "okay";
 
-  dr_mode = "peripheral";
-  maximum-speed = "high-speed";
-  pinctrl-0 = <&usb_pins>;
-  pinctrl-names = "default";
-  role-switch-default-mode = "peripheral";
-  usb-role-switch;
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	pinctrl-0 = <&usb_pins>;
+	pinctrl-names = "default";
+	role-switch-default-mode = "peripheral";
+	usb-role-switch;
 
-  usb_con: connector {
-    compatible = "gpio-usb-b-connector", "usb-b-connector";
-    type = "micro";
-    id-gpios = <&pio 41 GPIO_ACTIVE_HIGH>;
-    /*vbus-supply = <&mt6370_otg_vbus>;*/
-    vbus-supply = <&usb_p2_vbus>;
-  };
+	usb_con: connector {
+	compatible = "gpio-usb-b-connector", "usb-b-connector";
+	type = "micro";
+	id-gpios = <&pio 41 GPIO_ACTIVE_HIGH>;
+	/*vbus-supply = <&mt6370_otg_vbus>;*/
+	vbus-supply = <&usb_p2_vbus>;
+	};
 };
 
 &u2phy {
@@ -1099,3 +1103,17 @@
 &afe {
 	status = "okay";
 };
+
+&dither0 {
+	/delete-property/ power-domains;
+};
+
+&wdma0 {
+	status = "disabled";
+};
+
+&ovl0 {
+	status = "okay";
+};
+
+

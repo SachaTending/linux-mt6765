@@ -380,6 +380,7 @@
 			/* System Power Manager */
 			spm: power-controller {
 				compatible = "mediatek,mt6765-power-controller";
+				access-controllers = <&infracfg>;
 				#address-cells = <1>;
 				#size-cells = <0>;
 				#power-domain-cells = <1>;
@@ -474,6 +475,7 @@
 				};
 			};
 		};
+
 
 		watchdog: reset-controller@10007000 {
 			compatible = "mediatek,mt6765-wdt",
@@ -1009,19 +1011,13 @@
 
 
 		dsi_phy: dsi-phy@11c80000 {
-			compatible = "mediatek,mt6765-mipi-tx",
-				     "mediatek,mt8183-mipi-tx";
+			compatible = "mediatek,mt6765-mipi-tx";
 			reg = <0 0x11c80000 0 0x1000>;
-
 			clocks = <&apmixed CLK_APMIXED_MIPID0_26M>;
-
 			power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;
-
 			#clock-cells = <0>;
 			clock-output-names = "dsi_mppll";
-
 			#phy-cells = <0>;
-
 			status = "disabled";
 		};
 
@@ -1059,15 +1055,12 @@
 		disp_mutex: mutex@14001000 {
 			compatible = "mediatek,mt6765-disp-mutex";
 			reg = <0 0x14001000 0 0x1000>;
-
 			interrupts = <GIC_SPI 210 IRQ_TYPE_LEVEL_LOW>;
-
 			clocks = <&clk32k>;
-
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x1000 0x1000>;
 			mediatek,gce-events = <CMDQ_EVENT_MUTEX0_STREAM_EOF>,
 					      <CMDQ_EVENT_MUTEX1_STREAM_EOF>;
-
+			resets = <&mmsys MT6765_MMSYS_MUTEX_RST>;
 			power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;
 		};
 
@@ -1117,52 +1110,36 @@
 		};
 
 		ovl_2l0: ovl@1400c000 {
-			compatible = "mediatek,mt6765-disp-ovl-2l",
-				     "mediatek,mt8192-disp-ovl-2l";
+			compatible = "mediatek,mt6765-disp-ovl-2l";
 			reg = <0 0x1400c000 0 0x1000>;
-
 			interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_LOW>;
-
 			clocks = <&mmsys CLK_MM_DISP_OVL0_2L>;
-
+			resets = <&mmsys MT6765_MMSYS_DISP_OVL0_2L_RST>;
 			power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;
-
 			iommus = <&iommu M4U_PORT_DISP_OVL0_2L>;
-
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xc000 0x1000>;
-
-			status = "okay";
 		};
 
-		rdma0: dma-controller@1400d000 {
-			compatible = "mediatek,mt6765-disp-rdma",
-				     "mediatek,mt8183-disp-rdma";
+		rdma0: rdma@1400d000 {
+			compatible = "mediatek,mt6765-disp-rdma";
 			reg = <0 0x1400d000 0 0x1000>;
-
 			interrupts = <GIC_SPI 218 IRQ_TYPE_LEVEL_LOW>;
-
-			clocks = <&mmsys CLK_MM_MDP_RDMA0>;
-
+			clocks = <&mmsys CLK_MM_DISP_RDMA0>;
+			resets = <&mmsys MT6765_MMSYS_DISP_RDMA0_RST>;
 			power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;
-
 			iommus = <&iommu M4U_PORT_DISP_RDMA0>;
-
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xd000 0x1000>;
+			status = "okay";
 		};
 
 		wdma0: wdma@1400e000 {
 			compatible = "mediatek,mt6765-disp-wdma",
 				     "mediatek,mt8173-disp-wdma";
 			reg = <0 0x1400e000 0 0x1000>;
-
 			interrupts = <GIC_SPI 219 IRQ_TYPE_LEVEL_LOW>;
-
 			clocks = <&mmsys CLK_MM_DISP_WDMA0>;
-
 			power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;
-
 			iommus = <&iommu M4U_PORT_DISP_WDMA0>;
-
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xe000 0x1000>;
 		};
 
@@ -1226,40 +1203,30 @@
 			compatible = "mediatek,mt6765-disp-dither",
 				     "mediatek,mt8183-disp-dither";
 			reg = <0 0x14013000 0 0x1000>;
-
 			interrupts = <GIC_SPI 224 IRQ_TYPE_LEVEL_LOW>;
-
 			clocks = <&mmsys CLK_MM_DISP_DITHER0>;
-
+			resets = <&mmsys MT6765_MMSYS_DISP_DITHER0_RST>;
 			power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;
-
 			mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x3000 0x1000>;
 		};
 
 		dsi: dsi@14014000 {
-			compatible = "mediatek,mt6765-dsi",
-				     "mediatek,mt8183-dsi";
+			compatible = "mediatek,mt6765-dsi";
 			reg = <0 0x14014000 0 0x1000>;
-
 			interrupts = <GIC_SPI 225 IRQ_TYPE_LEVEL_LOW>;
-
 			clocks = <&mmsys CLK_MM_DSI0>,
 				 <&mmsys CLK_MM_DIG_DSI>,
 				 <&dsi_phy>;
 			clock-names = "engine", "digital", "hs";
-
 			power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;
-
 			phys = <&dsi_phy>;
 			phy-names = "dphy";
-
 			#address-cells = <1>;
 			#size-cells = <0>;
-
 			resets = <&mmsys MT6765_MMSYS_DSI_RST>;
-
 			status = "disabled";
 		};
+
 
 		imgsys: clock-controller@15020000 {
 			compatible = "mediatek,mt6765-imgsys", "syscon";

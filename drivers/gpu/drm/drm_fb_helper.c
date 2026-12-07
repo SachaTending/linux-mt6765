@@ -1304,7 +1304,7 @@ static int __drm_fb_helper_find_sizes(struct drm_fb_helper *fb_helper,
 		struct drm_crtc *crtc = mode_set->crtc;
 		struct drm_plane *plane = crtc->primary;
 
-		drm_dbg_kms(dev, "test CRTC %u primary plane\n", drm_crtc_index(crtc));
+		drm_info(dev, "test CRTC %u primary plane\n", drm_crtc_index(crtc));
 
 		drm_connector_list_iter_begin(fb_helper->dev, &conn_iter);
 		drm_client_for_each_connector_iter(connector, &conn_iter) {
