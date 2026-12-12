@@ -28,6 +28,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
@@ -1302,6 +1303,7 @@ static const struct drm_bridge_funcs mtk_dsi_bridge_funcs = {
 	.atomic_enable = mtk_dsi_bridge_atomic_enable,
 	.atomic_pre_enable = mtk_dsi_bridge_atomic_pre_enable,
 	.atomic_post_disable = mtk_dsi_bridge_atomic_post_disable,
+	.atomic_reset = drm_atomic_helper_bridge_reset,
 	.mode_valid = mtk_dsi_bridge_mode_valid,
 	.mode_set = mtk_dsi_bridge_mode_set,
 	.debugfs_init = mtk_dsi_bridge_debugfs_init,
@@ -1382,6 +1384,18 @@ static int mtk_dsi_encoder_init(struct drm_device *drm, struct mtk_dsi *dsi)
 	if (IS_ERR(dsi->connector)) {
 		drm_err(drm, "Unable to create bridge connector\n");
 		ret = PTR_ERR(dsi->connector);
+		goto err_cleanup_encoder;
+	}
+
+	/*
+	 * drm_bridge_connector_init() does not attach the encoder on this
+	 * kernel version; without this the connector has no possible_crtcs,
+	 * so both fbdev client setup and userspace (modetest) fail to find
+	 * a CRTC for it and no modeset ever happens.
+	 */
+	ret = drm_connector_attach_encoder(dsi->connector, &dsi->encoder);
+	if (ret) {
+		drm_err(drm, "Failed to attach connector to encoder: %d\n", ret);
 		goto err_cleanup_encoder;
 	}
 

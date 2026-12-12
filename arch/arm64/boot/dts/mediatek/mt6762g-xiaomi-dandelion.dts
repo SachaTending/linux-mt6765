@@ -31,24 +31,27 @@
 	};
 
 	chosen {
-		bootargs = "earlycon=mtk8250,0x11002000 video=DSI-1 console=ttyS0,921600n1 console=tty0 console=ttyGS0 root=/dev/mmcblk0p41 rootwait rootdelay=2 clk_ignore_unused regulator_ignore_unused pd_ignore_unused PMOS_NOSPLASH pstore.update_ms=1000 loglevel=9 fbcon=map:0";
+		bootargs = "earlycon=mtk8250,0x11002000 video=DSI-1 console=ttyS0,921600n1 console=tty0 console=ttyGS0 root=/dev/mmcblk0p41 rootwait rootdelay=2 clk_ignore_unused regulator_ignore_unused pd_ignore_unused PMOS_NOSPLASH pstore.update_ms=1000 loglevel=9 fbcon=map:0 fb.lockless_register_fb=1";
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 		stdout-path = "serial0:921600n8";
 		/*linux,initrd-start = <0x51100000>;
 		linux,initrd-end = <0x517ffd98>;*/
+	};
 
-		//framebuffer0: framebuffer@7ec50000 {
-		//	compatible = "simple-framebuffer";
-		//	memory-region = <&framebuffer_reserved>;
-		//	/*power-domains = <&spm MT6765_POWER_DOMAIN_DISP>;*/
-		//	width = <736>;
-		//	height = <1600>;
-		//	stride = <((720 + 16) * 4)>;
-		//	format = "a8r8g8b8";
-		//	status = "disabled";
-		//};
+	/*
+	 * Legacy framebuffer left by the bootloader.  Kept reserved but not
+	 * bound: the real DSI panel is used for output now.
+	 */
+	framebuffer0: framebuffer@7ec50000 {
+		compatible = "simple-framebuffer";
+		memory-region = <&framebuffer_reserved>;
+		width = <736>;
+		height = <1600>;
+		stride = <((720 + 16) * 4)>;
+		format = "a8r8g8b8";
+		status = "disabled";
 	};
 
 	memory@40000000 {
@@ -188,6 +191,72 @@
 		reg = <0 0x18000000 0 0x100000>;
 		interrupts = <GIC_SPI 268 IRQ_TYPE_LEVEL_LOW>;
 		memory-region = <&wifi_mem>;
+	};
+
+	/*
+	 * Legacy MTK modem (ECCCI / CCCI).  Reg/interrupt layout is copied
+	 * verbatim from the vendor DTB (LIVE_FDT_RECOVERY.dts:3095-3113).
+	 *
+	 * ccci,modem_info_v2 is the LK hand-off: LK overwrites this 12-word
+	 * struct at boot with the modem image location.  Until a driver binds,
+	 * this node mainly makes the hand-off observable through
+	 * /sys/firmware/devicetree/base/mddriver@10014000/ccci,modem_info_v2.
+	 *
+	 * MD1 power comes from the upstream genpd (MTK_SCPD_MODEM_LEGACY_PWRSEQ,
+	 * see drivers/pmdomain/mediatek/mt6765-pm-domains.h); vmodem is the
+	 * domain-supply attached in the board file.
+	 */
+	mddriver: mddriver@10014000 {
+		compatible = "mediatek,mddriver", "mediatek,mddriver-mt6765";
+
+		/* 0: CLDMA AP, 1: CLDMA misc, 2: CCIF AP, 3: CCIF MD */
+		reg = <0 0x10014000 0 0x1000>,
+		      <0 0x1021b000 0 0x1000>,
+		      <0 0x10209000 0 0x1000>,
+		      <0 0x1020a000 0 0x1000>;
+		reg-names = "cldma_ap", "cldma_md", "ccif_ap", "ccif_md";
+
+		interrupts = <GIC_SPI 165 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 148 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 149 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 261 IRQ_TYPE_EDGE_FALLING>;
+		interrupt-names = "cldma", "ccif_ap", "ccif_md", "md_wdt";
+
+		mediatek,mdhif_type = <3>;	/* CLDMA */
+		mediatek,md_id = <0>;		/* MD_SYS1 */
+		mediatek,md_generation = <0x1895>;
+		mediatek,offset_apon_md1 = <0x1c24>;
+		mediatek,cldma_capability = <6>;
+		mediatek,ap_plat_info = <6765>;
+
+		/* LK writes the real values here at boot; zeros = "no image". */
+		ccci,modem_info_v2 = <0 0 0 0 0 0 0 0 0 0 0 0>;
+
+		/*
+		 * No power-domains here on purpose: the bootloader already
+		 * powers MD1 up (and may keep the modem running), so making
+		 * the kernel re-run the SCPSYS power-on sequence wedges the
+		 * interconnect.  The driver checks the SPM MD1 status bit
+		 * before it touches any MD register.
+		 */
+		_vmodem-supply = <&mt6357_vmodem_reg>;
+
+		clocks = <&infracfg CLK_IFR_CLDMA_BCLK>,
+			 <&infracfg CLK_IFR_CCIF_AP>,
+			 <&infracfg CLK_IFR_CCIF_MD>,
+			 <&infracfg CLK_IFR_CCIF1_AP>,
+			 <&infracfg CLK_IFR_CCIF1_MD>,
+			 <&infracfg CLK_IFR_CCIF2_AP>,
+			 <&infracfg CLK_IFR_CCIF2_MD>,
+			 <&topckgen CLK_TOP_MD_26M>,
+			 <&topckgen CLK_TOP_MD_32K>;
+		clock-names = "infra-cldma-bclk",
+			      "infra-ccif-ap", "infra-ccif-md",
+			      "infra-ccif1-ap", "infra-ccif1-md",
+			      "infra-ccif2-ap", "infra-ccif2-md",
+			      "md-26m", "md-32k";
+
+		status = "okay";
 	};
 
 	cluster0_opp: opp-table-cluster0 {
@@ -489,10 +558,10 @@
 			reg = <0x00 0x47c80000 0x00 0x10000>;
 		};
 
-		//framebuffer_reserved: framebuffer@7ec50000 {
-		//	reg = <0x00 0x7ec50000 0x00 0xfb0000>;
-		//	no-map;
-		//};
+		framebuffer_reserved: framebuffer@7ec50000 {
+			reg = <0x00 0x7ec50000 0x00 0xfb0000>;
+			no-map;
+		};
 
 		minirdump: memory@47d70000 {
 			reg = <0x00 0x47d70000 0x00 0x10000>;
@@ -585,9 +654,13 @@
 	};
 
 	panel@0 {
-		compatible = "nokia,roo";
+		compatible = "boe,ft8006s";
 		reg = <0>;
-		/*backlight = <&mt6370_backlight>;*/
+
+		reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
+		/* Backlight enable rail (LCM-owned, active high). */
+		backlight-gpios = <&pio 154 GPIO_ACTIVE_HIGH>;
+
 		status = "okay";
 		port {
 			panel_in: endpoint {
@@ -600,6 +673,22 @@
 &dsi_phy {
 	status = "okay";
 };
+
+/*
+ * MD1 power domain: disabled during crash isolation.  vmodem is normally
+ * owned by the genpd, which enables it before MTCMOS on (vendor
+ * md1_pmic_setting_on() sets 0.8 V).
+ */
+#if 0
+&md1_pd {
+	domain-supply = <&mt6357_vmodem_reg>;
+};
+
+&mt6357_vmodem_reg {
+	regulator-min-microvolt = <800000>;
+	regulator-max-microvolt = <800000>;
+};
+#endif
 
 
 &cpu0 {
@@ -803,15 +892,85 @@
 		};
 	};
 
+	/*
+	 * TI BQ2560x family charging + power-path IC on the main charger I2C
+	 * bus.  The vendor driver reports part_no=8, revision=1 on this board;
+	 * the mainline bq256xx driver does not gate probe on the part number,
+	 * so bq25601 (same register map) is used.
+	 */
 	charger: charger@6b {
-		compatible = "ti,bq";
+		compatible = "ti,bq25601";
+		reg = <0x6b>;
+
+		/* USB input 4.5 V / 500 mA, 4.2 V 2 A charge. */
+		input-voltage-limit-microvolt = <4500000>;
+		input-current-limit-microamp = <500000>;
+		ti,watchdog-timeout-ms = <0>;
+		ti,no-thermistor;
+
+		status = "disabled";
 	};
 };
 
+/*
+ * The i2c6 controller (0x1100d000) times out on this board even with the
+ * pads muxed to SCL6/SDA6, so bit-bang the LCD bias bus on the same two
+ * pins instead (pads pulled up by the pinconf state).  i2c-gpio gets the
+ * lines with GPIO_OPEN_DRAIN; MTK pads cannot do that in hardware, so
+ * gpiolib emulates it by releasing the line (input) to drive it high.
+ */
 &i2c6 {
-	status = "okay";
+	/* Only the LCD bias chip lived here; see i2c-lcd-bias below. */
+	status = "disabled";
+};
 
-	clock-frequency = <100000>;
+/ {
+	i2c_lcd_bias: i2c-lcd-bias {
+		compatible = "i2c-gpio";
+		scl-gpios = <&pio 161 GPIO_ACTIVE_HIGH>;
+		sda-gpios = <&pio 162 GPIO_ACTIVE_HIGH>;
+		i2c-gpio,delay-us = <5>;
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		pinctrl-0 = <&i2c6_gpio_pins>;
+		pinctrl-names = "default";
+
+		/*
+		 * LCD bias supply (TPS65132) at 0x3e, as in the vendor DT
+		 * ("mediatek,i2c_lcd_bias").  The vendor lcm_init() pulls the
+		 * ENP/ENN pins high and then writes 0x13 to registers 0x00/0x01,
+		 * i.e. VPOS = VNEG = 4.0 V + 19 * 0.1 V = 5.9 V.
+		 *
+		 * Kept always-on for bring-up: the rails then come up from
+		 * regulator_init_complete() instead of being sequenced by the
+		 * panel driver, so a missing/again-failing TPS65132 cannot defer
+		 * the whole DSI/DRM pipeline.
+		 */
+		tps65132@3e {
+			compatible = "ti,tps65132";
+			reg = <0x3e>;
+
+			outp {
+				regulator-name = "lcd-bias-pos";
+				regulator-min-microvolt = <5900000>;
+				regulator-max-microvolt = <5900000>;
+				regulator-always-on;
+				regulator-boot-on;
+				enable-gpios = <&pio 168 GPIO_ACTIVE_HIGH>;
+			};
+
+			outn {
+				regulator-name = "lcd-bias-neg";
+				regulator-min-microvolt = <5900000>;
+				regulator-max-microvolt = <5900000>;
+				regulator-always-on;
+				regulator-boot-on;
+				enable-gpios = <&pio 173 GPIO_ACTIVE_HIGH>;
+			};
+		};
+	};
 };
 
 &mt6357_pmic {
@@ -897,6 +1056,17 @@
 				 <PINMUX_GPIO162__FUNC_SDA6>;
 			bias-pull-up;
 			input-enable;
+		};
+	};
+
+	/* Same pads as i2c6_pins, but as plain GPIOs for the i2c-gpio bus. */
+	i2c6_gpio_pins: i2c6-gpio-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO161__FUNC_GPIO161>,
+				 <PINMUX_GPIO162__FUNC_GPIO162>;
+			bias-pull-up;
+			input-enable;
+			drive-strength = <3>;
 		};
 	};
 

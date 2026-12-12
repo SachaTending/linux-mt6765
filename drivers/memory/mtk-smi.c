@@ -504,6 +504,15 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt6893 = {
 	.ostd		            = mtk_smi_larb_mt6893_ostd,
 };
 
+static const struct mtk_smi_larb_gen mtk_smi_larb_mt6765 = {
+	/*
+	 * MT6765 (unlike MT8167) has no larb-wide MMU_EN register at 0xfc0:
+	 * vendor m4u_config_port() enables translation per port with
+	 * SMI_LARB_NONSEC_CON(port) bit 0 (ddp: 0x380 + port * 4).
+	 */
+	.config_port                = mtk_smi_larb_config_port_gen2_general,
+};
+
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt8167 = {
 	/* mt8167 do not need the port in larb */
 	.config_port = mtk_smi_larb_config_port_mt8167,
@@ -548,7 +557,7 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt8195 = {
 static const struct of_device_id mtk_smi_larb_of_ids[] = {
 	{.compatible = "mediatek,mt2701-smi-larb", .data = &mtk_smi_larb_mt2701},
 	{.compatible = "mediatek,mt2712-smi-larb", .data = &mtk_smi_larb_mt2712},
-	{.compatible = "mediatek,mt6765-smi-larb", .data = &mtk_smi_larb_mt8167},
+	{.compatible = "mediatek,mt6765-smi-larb", .data = &mtk_smi_larb_mt6765},
 	{.compatible = "mediatek,mt6779-smi-larb", .data = &mtk_smi_larb_mt6779},
 	{.compatible = "mediatek,mt6795-smi-larb", .data = &mtk_smi_larb_mt8173},
 	{.compatible = "mediatek,mt6893-smi-larb", .data = &mtk_smi_larb_mt6893},

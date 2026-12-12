@@ -76,6 +76,7 @@ obj-y				+= keba/
 obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_CONSYS_INIT_MT6765)	+= consys-init/
+obj-$(CONFIG_MTK_CCCI_MINI)		+= ccci-mini/
 obj-$(CONFIG_MTK_STP)			+= stp/
 obj-$(CONFIG_WIFI_FWDL_MT6765)		+= wifi-fwdl/
 obj-$(CONFIG_WIFI_FWDL_MT6765_FULLMAC)	+= wifi-fwdl/

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_CCCI_MINI
+	tristate "Minimal MediaTek CCCI modem control (M1)"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	help
+	  Minimal, self-contained CCCI (ECCCI) driver for legacy MediaTek
+	  modems, currently implementing milestone M1 on MT6765: power up the
+	  MD1 subsystem (via the mainline MT6765 power domain), run the vendor
+	  PLL bring-up, release the MD boot vector and detect the HS1
+	  handshake in the CCIF SRAM.
+
+	  CLDMA and the /dev/ttyC0 AT channel are not implemented yet.
+
+	  Say Y if you are bringing up the modem on an MT6765 device.
